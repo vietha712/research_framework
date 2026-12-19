@@ -1,0 +1,58 @@
+# Working rules
+
+Read `VISION.md` before any research task, and again whenever the direction is unclear. It
+states the problem, fixes the research questions and what counts as evidence, and shows
+where each question stands. Thresholds are in `protocol/protocol.json`. What the code must do is
+in `spec/`. This block, `.claude/skills/` and the CI workflow are installed by the research
+harness (`python -m harness init`); change them in the framework repository, not here.
+Rules specific to this project follow the block.
+
+## Flow
+
+Every piece of research goes through these stages in order. Each is a command; a stage
+starts only when the one before it has produced its output.
+
+| # | Command | Produces | Done when |
+|---|---|---|---|
+| 1 | `/brainstorm` | ranked ideas, each with a result that would kill it | one idea chosen, its unchecked assumptions listed |
+| 2 | `/survey` | `research_notes/<topic>.md` | closest work, novelty verdict and expected baselines are sourced |
+| 3 | `/design` | `design/<experiment>.md`; proposals for `VISION.md` and the protocol | all eight sections filled, author accepted the proposals |
+| 4 | `/write-code` | spec item, marked test, code | `ruff`, `pytest` and `harness check` pass |
+| 5 | `/run-experiment` | `results/<experiment>.json` | `harness run` wrote it |
+| 6 | `/verify-results` | the report | `harness verify` passes |
+| 7 | `/write-paper` | claim, macro, sentence | claim prints `backed`, paper compiles |
+
+No code before stage 3 is done: an experiment module without a complete design record
+fails `harness check`. Going back a stage is normal; skipping one is not.
+
+```bash
+.venv/bin/ruff check .                        # lint, including commented-out code
+.venv/bin/python -m pytest -q                 # the project's unit tests
+.venv/bin/python -m harness check             # spec tracing, design gate, comment share, managed files
+.venv/bin/python -m harness run [name]        # the only way a result file is written
+.venv/bin/python -m harness verify            # must pass before any number is reported
+.venv/bin/python -m harness paper             # the only way paper/generated/ is written
+```
+
+## Rules
+
+* Report what `verify` and the result file say, including refuted and not-tested
+  hypotheses. A refuted hypothesis is a result, not a bug to fix.
+* Never change `VISION.md`, the protocol, a test expectation or a control tolerance to
+  make something pass. Propose the change and stop on that item.
+* Never write or edit files in `results/` or `paper/generated/`. Never call synthetic
+  results evidence.
+* Code is spec-anchored: a public function or class in a package listed under
+  `[tool.harness] spec` in `pyproject.toml` needs an item in `spec/` and a test marked with
+  the item's id. Spec first, then test, then code.
+* Code: no comments that restate the code or the spec; one-line docstrings; no dead code,
+  no unused options. `harness check` enforces the comment limit.
+* Do not add planning or status documents. Direction goes in `VISION.md`, experiment
+  designs in `design/`, behaviour in `spec/`, numbers in `results/`, claims in
+  `paper/claims.json`.
+* A planned input that is missing is named, never replaced by synthetic data silently.
+* The harness is an installed package that knows nothing about this project. A change to
+  how results are run, verified or traced is made in the framework repository through its
+  own spec and tests, never by working around it here.
+
+`research-vision` is not a stage: it applies throughout and guards scope and changes of direction.

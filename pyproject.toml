@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "research-harness"
+version = "0.1.0"
+description = "Staged research flow for a human and AI agents: runner, verifier, paper numbers, spec tracing and managed project files."
+requires-python = ">=3.11"
+
+[tool.setuptools]
+packages = ["harness"]
+
+[tool.setuptools.package-data]
+harness = ["templates/**/*", "seed/**/*"]
+
+[tool.harness]
+code = ["harness"]
+spec = ["harness"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = ["spec(*ids): spec items the test checks"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "ERA"]
