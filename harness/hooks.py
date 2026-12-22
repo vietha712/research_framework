@@ -164,7 +164,9 @@ def _bash(event: dict, root: Path) -> str:
     if _unloaded(event, needed):
         return _deny(event, f"Invoke the `{_unloaded(event, needed)[0]}` skill with the Skill tool before this "
                             "command.")
-    problems = project.check(root) if re.search(r"\bgit\s+commit\b", command) else []
+    moved = re.match(r"cd\s+[\"']?([^\s\"';&|]+)", typed.strip())
+    here = moved is None or Path(root, moved[1]).resolve().is_relative_to(root.resolve())
+    problems = project.check(root) if here and re.search(r"\bgit\s+commit\b", command) else []
     if problems:
         return _deny(event, "`python -m harness check` fails; fix before committing:\n- " + "\n- ".join(problems[:12]))
     return ""

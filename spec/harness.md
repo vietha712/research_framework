@@ -384,7 +384,8 @@ print:
   `harness run` and `run-experiment` was not invoked, or a `harness paper` and
   `write-paper` was not; when it stops processes by name or all at once (`pkill`,
   `killall`, `kill -1`), since an agent stops only what it started, by process id; and when it is `git commit` while `check` reports a problem,
-  which the reason lists.
+  which the reason lists (a command that first changes to a directory outside the
+  project commits elsewhere and is not judged by this project's check).
 * `PostToolUse` for a file-editing tool: `additionalContext` listing, for a Python file in
   the code directories, its comment problems (HAR-10) and, for a `.tex` file of the paper,
   its history-style lines (HAR-30) and typed numbers (HAR-28); and for a paper source or

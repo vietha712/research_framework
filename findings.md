@@ -144,3 +144,10 @@ Status: accepted: only a review of the module's code, or unit-level records comp
 Found: 2026-12-22, external review of the harness
 Cause: a hook has no secret; the shell guard refuses commands that name the records, which a determined command avoids
 Status: accepted: the gate proves an honest session invoked the skill, not that a hostile one did
+
+## F-22 The commit gate of one project refused a commit made in another repository
+Found: 2026-12-22, hook denial while committing the framework from a project session
+Cause: the gate ran the project's check for every command that contained `git commit`, wherever the command went first
+Guard: HAR-25
+Test: test_the_commit_gate_judges_commits_in_this_project_only
+Status: closed

@@ -1652,3 +1652,17 @@ def test_the_handover_asks_for_a_finding_when_a_reply_admits_a_fault(toy):
 def test_the_shell_guard_refuses_a_kill_by_name(toy, command, denied):
     event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
     assert (_decision(hooks.respond(event, toy)) == "deny") is denied
+
+
+@pytest.mark.spec("HAR-25")
+def test_the_commit_gate_judges_commits_in_this_project_only(toy, tmp_path_factory):
+    elsewhere = tmp_path_factory.mktemp("other-repository")
+
+    def bash(command):
+        return _decision(hooks.respond({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                        "tool_input": {"command": command}}, toy))
+
+    assert project.check(toy) != []
+    assert bash("git commit -m x") == "deny" and bash(f"cd {toy} && git commit -m x") == "deny"
+    assert bash(f"cd {toy}/experiments && git add -A && git commit -m x") == "deny"
+    assert bash(f"cd {elsewhere} && git add -A && git commit -m x") is None
