@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import hashlib
 import importlib
 import json
@@ -16,7 +17,7 @@ import tomllib
 from importlib import metadata
 from pathlib import Path
 
-from harness import mlsec, observe, project, vision
+from harness import findings, mlsec, observe, project, vision
 
 DECIMALS = 6
 RUN_KINDS = ("pilot", "confirmatory")
@@ -29,7 +30,8 @@ OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 LEDGER = "ledger.jsonl"
 TYPED = "typed.json"
 FROZEN = "FROZEN.sha256"
-COMMANDS = ["init", "check", "run", "verify", "paper", "status", "report", "hook", "refs", "power", "freeze"]
+COMMANDS = ["init", "check", "run", "verify", "paper", "status", "report", "hook", "refs", "power", "freeze",
+            "finding"]
 PINNED = {"PYTHONHASHSEED": "0", "TZ": "UTC", "LC_ALL": "C"}
 NUMBER = re.compile(r"\\num\{\s*(-?\d+(?:\.\d+)?)\s*\}"
                     r"|(?<![\w.\\{/-])(\d+\.\d+)(?![\w}.]|\\[a-z])|(\d+(?:\.\d+)?)\s*\\%")
@@ -229,7 +231,7 @@ def freeze_problems(root: Path) -> list:
     """What stands between the project and a frozen plan."""
     protocol = root / "protocol/protocol.json"
     confirmatory = [name for name, module in sorted(registry().items()) if module.RUN_KIND == "confirmatory"]
-    out = project.check(root) + rule_problems(json.loads(protocol.read_text()))
+    out = project.check(root) + rule_problems(json.loads(protocol.read_text())) + findings.unresolved(root)
     out += [problem for name in confirmatory for problem in review_problems(root, name)]
     return out + (["protocol: already frozen"] if protocol.with_name(FROZEN).exists() else [])
 
@@ -597,6 +599,10 @@ def main(argv=None, root: Path | None = None) -> int:
     protocol, results, claims = root / "protocol/protocol.json", root / "results", root / "paper/claims.json"
     if args.command == "hook":
         print(hooks.respond(json.load(sys.stdin), root), end="")
+        return 0
+    if args.command == "finding":
+        ident = findings.add(root, args.name, date.today().isoformat())
+        print(f"{ident} recorded as open in {findings.REGISTER}: state its cause, add a guard and a test, close it")
         return 0
     if args.command == "refs":
         problems = refs.problems(root) + refs.online_problems(root)

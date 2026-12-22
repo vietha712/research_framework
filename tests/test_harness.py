@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import flow, hooks, mlsec, observe, project, refs, runner, style, trace, vision
+from harness import findings, flow, hooks, mlsec, observe, project, refs, runner, style, trace, vision
 
 ROOT = Path(__file__).resolve().parents[1]
 TOY = '''DATA_KIND = "synthetic"
@@ -890,7 +890,8 @@ def test_commands_wait_for_their_skill_and_a_commit_for_a_clean_check(toy):
                        "tool_input": {"skill": skill}}, toy)
     assert bash(".venv/bin/python -m harness run toy") == "" and bash("python -m harness paper") == ""
     refused = json.loads(bash("git add -A && git commit -m x"))["hookSpecificOutput"]
-    assert refused["permissionDecision"] == "deny" and "CLAUDE.md: differs" in refused["permissionDecisionReason"]
+    assert refused["permissionDecision"] == "deny"
+    assert ".claude/settings.json: differs" in refused["permissionDecisionReason"]
     project.install(toy)
     assert bash("git add -A && git commit -m x") == "" and bash("git status") == ""
 
@@ -1579,3 +1580,75 @@ def test_freeze_writes_the_plan_once_and_verify_holds_every_file_to_it(toy, monk
     assert capsys.readouterr().out == flow.power(PROTOCOL)
     monkeypatch.setattr(refs, "online_problems", lambda root: ["paper/refs.bib: x: 10.1/y does not resolve"])
     assert runner.main(["refs"]) == 1 and "does not resolve" in capsys.readouterr().out
+
+
+REGISTER = """# Findings
+
+## F-1 A guard was missing
+Found: 2026-12-22, in session
+Cause: the rule was prose
+Guard: A-1
+Test: test_f
+Status: closed
+
+## F-2 A known limit
+Found: 2026-12-22, review
+Cause: no program can see it
+Status: accepted: only code review catches it
+"""
+
+
+@pytest.mark.spec("HAR-37", "HAR-14", "HAR-8")
+def test_findings_are_held_to_their_guard_and_test(toy, capsys):
+    project.install(toy)
+    _write(toy, {"findings.md": REGISTER, "tests/test_a.py": TEST})
+    assert [(e["id"], e["Status"]) for e in findings.entries(toy)] == [
+        ("F-1", "closed"), ("F-2", "accepted: only code review catches it")]
+    assert findings.problems(toy) == []
+    assert runner.main(["finding", "The guard misfired on quoted text"]) == 0
+    assert "F-3 recorded as open" in capsys.readouterr().out
+    assert findings.entries(toy)[2] == {"id": "F-3", "title": "The guard misfired on quoted text",
+                                        "Found": runner.date.today().isoformat(), "Status": "open"}
+    assert findings.problems(toy) == []
+    assert findings.unresolved(toy) == ["findings.md: F-3 is open: The guard misfired on quoted text"]
+    still_open = findings.unresolved(toy)[0]
+    assert still_open in flow.status(toy) and still_open in runner.freeze_problems(toy)
+    assert hooks.handover("done", toy) == findings.unresolved(toy)
+    broken = (REGISTER.replace("Test: test_f", "Test: test_gone, harness:test_elsewhere")
+              .replace("Status: accepted: only code review catches it", "Status: done")
+              + "\n## F-2 Again\nFound: today\nCause: c\nGuard:\nTest:\nStatus: closed\n")
+    _write(toy, {"findings.md": broken})
+    assert findings.problems(toy) == [
+        "findings.md: F-2 appears twice",
+        "findings.md: F-1 names the test test_gone, which does not exist",
+        "findings.md: F-2: status 'done' is not open, closed or accepted: <reason>",
+        "findings.md: F-2 is closed without a Guard", "findings.md: F-2 is closed without a Test"]
+    (toy / "findings.md").unlink()
+    assert findings.problems(toy) == [] and findings.add(toy, "First", "2026-12-22") == "F-1"
+
+
+@pytest.mark.spec("HAR-37")
+def test_the_register_of_this_repository_is_complete():
+    assert findings.problems(ROOT) == [] and findings.unresolved(ROOT) == []
+    assert len(findings.entries(ROOT)) >= 21
+
+
+@pytest.mark.spec("HAR-25", "HAR-37")
+def test_the_handover_asks_for_a_finding_when_a_reply_admits_a_fault(toy):
+    asked = hooks.handover("The guard misfired on my own command, so I narrowed it.", toy)
+    assert asked == ['the message reports a fault ("misfired") and cites no finding; record it with '
+                     '`python -m harness finding "<what went wrong>"` and cite its id']
+    assert hooks.handover("The guard misfired on my own command; recorded as F-11 and closed.", toy) == []
+    assert hooks.handover("Both suites pass.", toy) == []
+    assert hooks.route("that should not happen again, improve the harness") == ["improve"]
+    assert hooks.governing("findings.md", toy) == ["improve"]
+
+
+@pytest.mark.spec("HAR-25")
+@pytest.mark.parametrize("command, denied", [
+    ("pkill -f 'harness run'", True), ("killall python", True), ("kill -9 -1", True),
+    ("kill 3265759", False), ("kill -TERM 3265759", False), ("pgrep -af harness", False),
+])
+def test_the_shell_guard_refuses_a_kill_by_name(toy, command, denied):
+    event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
+    assert (_decision(hooks.respond(event, toy)) == "deny") is denied

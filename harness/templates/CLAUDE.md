@@ -81,3 +81,5 @@ refused: the module of an experiment cannot be written before its design record 
   record's `## Pitfalls` section, and never disable `mlsec` or `splits` in `pyproject.toml`.
 
 `research-vision` is not a stage: it applies throughout and guards scope and changes of direction.
+`improve` is not a stage either: whenever something went wrong, it turns the fault into an entry
+in `findings.md`, a guard and a test (`python -m harness finding "<what went wrong>"`).

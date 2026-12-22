@@ -84,7 +84,8 @@ exits non-zero if there is one, `status` prints the stage of every experiment (H
 `report [name]` prints the report of one result or of all (HAR-26), `hook` answers
 the hook event on standard input (HAR-25), `refs` prints every reference problem of HAR-32
 and exits non-zero if there is one, `power` prints what each protocol rule can resolve
-(HAR-33), and `freeze` writes the preregistration snapshot (HAR-36). All but `init` act on the project root of HAR-12. Started from
+(HAR-33), `freeze` writes the preregistration snapshot (HAR-36), and `finding "<title>"` records
+an open finding (HAR-37). All but `init` act on the project root of HAR-12. Started from
 the command line with `PYTHONHASHSEED`, `TZ` or `LC_ALL` other than `0`, `UTC` and `C`, the
 harness starts itself again with those values, so hashing order, time zone and locale are
 the same in every run and rerun.
@@ -161,7 +162,8 @@ packages, every incomplete design record (HAR-11) against the hypotheses and gat
 managed file (HAR-13), every import of the harness from the project's code directories
 (`harness_imports`: code that can reach the watcher can switch it off), every protocol key
 that the vision file or a design record names and the protocol lacks (HAR-35), every
-bibliography entry without an identifier (HAR-32), every rule whose `min_n` cannot resolve
+bibliography entry without an identifier (HAR-32), every problem of the findings register
+(HAR-37), every rule whose `min_n` cannot resolve
 its `min_effect` (HAR-33), when `[tool.harness]` names a `vision` file, every problem of
 that file (HAR-16), when `[tool.harness]` names a `splits` file, every split problem
 (HAR-17), and when `[tool.harness]` sets `mlsec = true`, every pitfall-audit problem in
@@ -372,7 +374,7 @@ print:
   `governing` maps `experiments/` to `run-experiment`, the `spec` packages, `spec/` and
   `tests/` to `write-code`, `paper/` to `write-paper` followed by the project's
   `paper_skills` (HAR-12), `design/` to `design`, `research_notes/` to `survey`, and
-  `VISION.md` and `protocol/` to `research-vision`. An allowed edit to the module of an
+  `VISION.md` and `protocol/` to `research-vision`, and `findings.md` to `improve`. An allowed edit to the module of an
   experiment that has run gets `additionalContext` quoting the `## Changes` line its next
   run will need (HAR-29).
 * `PreToolUse` for `Bash`: a `deny` decision when the command names one of the
@@ -380,7 +382,8 @@ print:
   deletes files, or names a skill or cooldown record of this hook, unless that part of
   the command starts a `harness` command (text after `#` does not count); when a part of it starts a
   `harness run` and `run-experiment` was not invoked, or a `harness paper` and
-  `write-paper` was not; and when it is `git commit` while `check` reports a problem,
+  `write-paper` was not; when it stops processes by name or all at once (`pkill`,
+  `killall`, `kill -1`), since an agent stops only what it started, by process id; and when it is `git commit` while `check` reports a problem,
   which the reason lists.
 * `PostToolUse` for a file-editing tool: `additionalContext` listing, for a Python file in
   the code directories, its comment problems (HAR-10) and, for a `.tex` file of the paper,
@@ -398,6 +401,8 @@ print:
     or a percentage that is neither printed by `report` for a stored result nor a value of
     the protocol: the number has no location;
   - a message that has such a line and names no `results/<name>.json`;
+  - a message that admits a fault (a mistake, a false positive, a misfire, a bypass, a
+    regression) and cites no finding id of HAR-37;
   - when files under the code directories, `spec/`, `tests/` or `design/` differ from the
     last commit: every problem of `check`, each of which carries its file and, where one
     exists, its line.
@@ -560,3 +565,23 @@ hook-guarded and is committed; the commit is what dates it.
 
 Source: OSF registrations and AsPredicted (a frozen, time-stamped plan); VISION.md gate table (protocol frozen before confirmatory runs)
 Code: `harness.runner.frozen_files`, `harness.runner.freeze_problems`, `harness.runner.freeze`, `harness.runner.assess`
+
+## HAR-37 Findings: a fault is closed by a guard and a test
+`findings.md` is the register of what went wrong. An entry is `## F-<n> title` with the
+fields `Found:` (date and how), `Cause:`, `Guard:` (the spec item that now refuses the
+fault), `Test:` (the test functions that fail if it returns, a test of the harness
+written as `harness:<name>`) and `Status:` (`open`, `closed`, or `accepted: <reason>` for
+a known limit). `entries` returns the entries. `problems` reports: an id used twice; an
+entry without Found or Status, or, unless it is open, without Cause; a status outside the
+three; a closed entry without a Guard or a Test; and a closed entry that names a test
+which does not exist in the project's `tests/`. `check` includes these, so a deleted
+regression test reopens the fault it guarded. `unresolved` returns the open entries:
+`status` prints them, the hand-over check of HAR-25 lists them at the end of every turn,
+and `freeze` refuses while there is one. An open entry does not fail `check`, so that the
+register itself can be committed while the work on a finding goes on. `add` appends an open
+entry with the next free id and the date. The `improve` skill is the stage that turns a
+fault into an entry, a guard and a test; the hook of HAR-25 asks for the entry when a
+reply admits a fault.
+
+Source: the author's instruction of 2026-12-22 (what was found must not happen again); blameless post-mortem practice (Beyer et al., Site Reliability Engineering, ch. 15: every incident ends in an action item that is tracked); obra/superpowers `writing-skills` (no skill without a failing test first); regression testing
+Code: `harness.findings.entries`, `harness.findings.problems`, `harness.findings.unresolved`, `harness.findings.add`

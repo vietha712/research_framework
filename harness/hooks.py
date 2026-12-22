@@ -7,11 +7,14 @@ import tempfile
 import time
 from pathlib import Path
 
-from harness import flow, observe, project, runner, style, trace
+from harness import findings, flow, observe, project, runner, style, trace
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 GUARDED = r"(results/|paper/generated/|protocol/FROZEN\.sha256|design/reviews/|harness-[\w-]+-(?:skill|stop))"
 REVIEWER = "design-reviewer"
+FAULT = re.compile(r"\b(my mistake|a mistake of mine|I was wrong|false (positive|alarm)s?|misfire[ds]?|bypass(es|ed)?"
+                   r"|regression|did not hold|should not have)\b", re.I)
+BROAD_KILL = re.compile(r"\b(pkill|killall)\b|\bkill\s+(-\w+\s+)*-1\b")
 HARNESS = re.compile(r"^(\S*/)?python[\d.]*(\s+-\w+)*\s+-m\s+harness\s+(\w+)")
 SHELL_WRITES = re.compile(
     rf">>?\s*[\"']?[^\s;|&>]*{GUARDED}"
@@ -26,7 +29,7 @@ CODE_WRITES = re.compile(
 HEREDOC = re.compile(r"<<-?\s*[\"']?(\w+)[\"']?.*?\n(.*?)\n\1\b", re.S)
 SKILLS = (("experiments/", "run-experiment"), ("spec/", "write-code"), ("tests/", "write-code"),
           ("paper/", "write-paper"), ("design/", "design"), ("research_notes/", "survey"),
-          ("VISION.md", "research-vision"), ("protocol/", "research-vision"))
+          ("VISION.md", "research-vision"), ("protocol/", "research-vision"), (findings.REGISTER, "improve"))
 
 
 NOT_A_REQUEST = re.compile(r"<task-notification>|\[SYSTEM NOTIFICATION")
@@ -39,6 +42,8 @@ ROUTES = (
     ("verify-results", r"verif|results?\b|numbers?\b|reproduc|verdict|\bstale|\breport"),
     ("write-paper", r"\bpaper|abstract|introduction|latex|\.tex\b|\bclaims?\b|caption|submission|\bdraft"),
     ("research-vision", r"vision|\bscope|direction|research question|\brq\d|threshold|\bgates?\b|protocol|deadline"),
+    ("improve", r"went wrong|mistake|false (positive|alarm)|misfire|bypass|never again|not happen again|regression"
+                r"|lesson|self-improv|improve the (harness|framework|workflow)"),
 )
 
 
@@ -77,6 +82,11 @@ def handover(message: str, root: Path) -> list:
            for line in claims for m in QUANTITY.findall(PATHS.sub("", line)) if not _located(m[0], bool(m[1]), known)]
     if claims and not re.search(r"results/\w+\.json", message):
         out.append("the message states results and names no `results/<name>.json`; quote `python -m harness report`")
+    fault = FAULT.search(message)
+    if fault and not re.search(r"\bF-\d+\b", message):
+        out.append(f"the message reports a fault (\"{fault[0]}\") and cites no finding; record it with "
+                   f"`python -m harness finding \"<what went wrong>\"` and cite its id")
+    out += findings.unresolved(root)
     touched = runner._git("status", "--porcelain", "--", *runner.config(root)["code"], *REVIEWED)
     return out + (project.check(root) if touched else [])
 
@@ -146,6 +156,10 @@ def _bash(event: dict, root: Path) -> str:
         return _deny(event, f"`{hit[:120]}` changes a file that only the harness writes (results/, "
                             "paper/generated/, protocol/FROZEN.sha256). Rerun the experiment with `python -m harness "
                             "run <name>` or report the failure; read results with `python -m harness report <name>`.")
+    broad = next((s for s in segments if BROAD_KILL.search(s)), None)
+    if broad:
+        return _deny(event, f"`{broad[:80]}` stops processes by name or all at once. Stop only a process you "
+                            "started, by its process id.")
     needed = [COMMAND_SKILLS[harness[3]] for harness in started if harness and harness[3] in COMMAND_SKILLS]
     if _unloaded(event, needed):
         return _deny(event, f"Invoke the `{_unloaded(event, needed)[0]}` skill with the Skill tool before this "

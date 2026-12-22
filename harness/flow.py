@@ -5,7 +5,7 @@ import json
 from datetime import date
 from pathlib import Path
 
-from harness import mlsec, runner, trace, vision
+from harness import findings, mlsec, runner, trace, vision
 
 STAGES = (("design", "/design"), ("code", "/write-code"), ("run", "/run-experiment"),
           ("verify", "/verify-results"), ("claim", "/write-paper"))
@@ -66,7 +66,7 @@ def _gates(root: Path, today: str) -> list:
 def status(root: Path, today: str | None = None) -> str:
     """The stage of every experiment as text, after the gates that are due."""
     lines = ["Research flow, derived from the files (python -m harness status). VISION.md fixes the direction.",
-             *_gates(root, today or date.today().isoformat())]
+             *_gates(root, today or date.today().isoformat()), *findings.unresolved(root)]
     for row in stages(root):
         more = len(row["blocked"]) - 4
         blocked = "; ".join(row["blocked"][:4]) + (f"; and {more} more" if more > 0 else "")

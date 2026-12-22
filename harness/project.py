@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from harness import mlsec, refs, runner, trace, vision
+from harness import findings, mlsec, refs, runner, trace, vision
 
 TEMPLATES = Path(__file__).parent / "templates"
 SEED = Path(__file__).parent / "seed"
@@ -81,7 +81,7 @@ def check(root: Path) -> list:
             if share > cfg["max_comment_share"]:
                 out.append(f"{path.relative_to(root)}: comment share {share:.2f} over {cfg['max_comment_share']}")
     out += trace.harness_imports(root, cfg["code"]) if root != runner.Path(__file__).parents[1] else []
-    out += trace.protocol_links(root, proto) + refs.problems(root)
+    out += trace.protocol_links(root, proto) + refs.problems(root) + findings.problems(root)
     out += [problem for problem in runner.rule_problems(proto) if "cannot resolve" in problem]
     extra = vision.problems(root, cfg["vision"]) if "vision" in cfg else []
     if "splits" in cfg:
