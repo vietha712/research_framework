@@ -88,13 +88,18 @@ without a mark.
 Source: OpenFastTrace (uncovered, orphaned and duplicate items); jamb (`pytest.mark.requirement`, fail on uncovered)
 Code: `harness.trace.problems`, `harness.trace.items`, `harness.trace.public_symbols`, `harness.trace.marks`
 
-## HAR-10 Comment share
-`comment_share` is the number of lines carrying a comment or a docstring over the number
-of non-blank lines. Files of 20 or more non-blank lines in the code directories stay at
-or below `max_comment_share` of HAR-12; `check` reports the ones that do not.
+## HAR-10 The code is the document
+`comment_problems` reports, as `path:line: text`, every comment in a file that is not a
+pin or a tool directive, and every docstring longer than one line. A pin is a comment
+that holds only bracketed ids, such as `# [SWS_IdsM_00503]`; a directive starts with
+`noqa`, `type:` or `pragma`. A comment that explains the code is a second description of
+it that nothing keeps true, so the explanation goes where it is checked: the name, the
+spec item, or the design record. `comment_share` is the number of lines carrying a comment
+or a docstring over the number of non-blank lines; files of 20 or more non-blank lines in
+the code directories stay at or below `max_comment_share` of HAR-12. `check` reports both.
 
-Source: CLAUDE.md, working rules (code)
-Code: `harness.trace.comment_share`, `harness.project.check`
+Source: CLAUDE.md, working rules (code); Böckeler on spec-anchored development (one living description, not two)
+Code: `harness.trace.comment_share`, `harness.trace.comment_problems`, `harness.project.check`
 
 ## HAR-11 Design before code
 Every module in `experiments/` has a record `design/<module>.md` with a non-empty section
@@ -121,7 +126,7 @@ Code: `harness.runner.project_root`, `harness.runner.config`
 ## HAR-13 Managed files
 `install` copies the files under `harness/templates/` into a project: the skills, the CI
 workflow, the permission rules and the working rules. Skills and the workflow are replaced
-whole. `.claude/settings.json` keeps what the project has and gains every `deny` and `ask`
+whole; a skill is at most 60 lines, the rest of what it would say being a check. `.claude/settings.json` keeps what the project has and gains every `deny` and `ask`
 rule of the template. `CLAUDE.md` keeps the project's text and gets the working rules
 between the lines `<!-- harness:begin -->` and `<!-- harness:end -->`, replacing an earlier
 block or going on top when there is none. Files under `harness/seed/` belong to the project
@@ -136,7 +141,7 @@ Code: `harness.project.install`, `harness.project.stale`
 ## HAR-14 Check
 `check` returns the problems of a project: every broken trace link (HAR-9) for the `spec`
 packages, every incomplete design record (HAR-11) against the hypotheses and gates of
-`protocol/protocol.json`, every code file over the comment limit (HAR-10), every stale
+`protocol/protocol.json`, every explanatory comment and every code file over the comment limit (HAR-10), every stale
 managed file (HAR-13), when `[tool.harness]` names a `vision` file, every problem of
 that file (HAR-16), when `[tool.harness]` names a `splits` file, every split problem
 (HAR-17), and when `[tool.harness]` sets `mlsec = true`, every pitfall-audit problem in
@@ -310,7 +315,9 @@ print:
   begins from where the project stands.
 * `UserPromptSubmit`: `route` matches the prompt against one pattern per skill, case
   ignored, and returns the skills that match in the order of the flow; the answer names
-  them as the skills to load before any other tool call, and is empty when none matches.
+  them as the skills to load before any other tool call, and is empty when none matches
+  or when the prompt is a task notification and not a request. When more than three match,
+  the answer asks for `status` and the skill of the stage the request is at instead.
 * `PreToolUse` for a file-editing tool: a `deny` decision when the file is under
   `results/` or `paper/generated/` or is `protocol/FROZEN.sha256`, and when it is an
   experiment module whose design record is incomplete (the reason lists what is missing
@@ -322,17 +329,30 @@ print:
 * `PreToolUse` for `Bash`: a `deny` decision when the command names one of the three
   guarded locations together with a redirection or a command that writes, moves or
   deletes files, unless it is a `harness` command.
+* `Stop`, unless the event says a stop hook is already active or this session was sent
+  back less than 60 seconds ago (the flag alone is not reliable when other hook output
+  comes between two stops): a `block` decision whose
+  reason lists what the hand-over lacks, or nothing when it lacks nothing. `handover`
+  returns that list for the last message of the turn:
+  - a line that names an experiment or a protocol hypothesis or gate and carries a decimal
+    or a percentage that is neither printed by `report` for a stored result nor a value of
+    the protocol: the number has no location;
+  - a message that has such a line and names no `results/<name>.json`;
+  - when files under the code directories, `spec/`, `tests/` or `design/` differ from the
+    last commit: every problem of `check`, each of which carries its file and, where one
+    exists, its line.
 * anything else: nothing.
 
 `install` merges the template's `hooks` into `.claude/settings.json` the way it merges
 permission rules. The Bash rule is a tripwire, not a wall: HAR-2, HAR-20 and HAR-23 are
 what a determined edit still has to get past.
 
-Source: Claude Code hooks reference (code.claude.com/docs/en/hooks, read 2026-12-22): exit 0 with a `hookSpecificOutput.permissionDecision` of `deny` blocks a tool call in every permission mode, plain stdout of `SessionStart` enters the context, no hook can force a skill to load; METR 2025 (instructions do not stop evaluator edits)
-Code: `harness.hooks.respond`, `harness.hooks.route`, `harness.project.install`
+Source: Claude Code hooks reference (code.claude.com/docs/en/hooks, read 2026-12-22): exit 0 with a `hookSpecificOutput.permissionDecision` of `deny` blocks a tool call in every permission mode, plain stdout of `SessionStart` enters the context, no hook can force a skill to load, and a turn that stop hooks continued eight times in a row is ended regardless, so `verify` and CI stay the gate; anthropics/claude-code issue 54360 (`stop_hook_active` false on repeated fires; a 60-second sentinel as the workaround); obra/superpowers `verification-before-completion` (no completion claim without fresh evidence) and `code-reviewer.md` (file:line per finding); diet103/claude-code-infrastructure-showcase (prompt router from a rules file); S. Spence's router trials (keyword routers misfire); METR 2025 (instructions do not stop evaluator edits)
+Code: `harness.hooks.respond`, `harness.hooks.route`, `harness.hooks.handover`, `harness.project.install`
 
 ## HAR-26 Report
-`report` returns, for one result, the text to quote when the result is reported: the
+`report` returns, for one result, the text to quote when the result is reported, every
+line ending in the place it was read from (`results/<name>.json#/payload/...`): the
 experiment, data kind, run kind and whether `assess` passes without the rerun, naming the
 failed checks; each verdict leaf with, when it has evidence, the value, the operator, the
 protocol path, the threshold and `n`; each control with its numbers and whether it holds; how
@@ -365,3 +385,15 @@ as a macro of HAR-7.
 
 Source: showyourwork (a number in the paper is a build dependency); Beel et al. 2025 (hallucinated numerical results); docs/design.md, "Limits" (typed numbers were prevented by convention only)
 Code: `harness.runner.typed_number_problems`, `harness.runner.verify`
+
+## HAR-29 Change of plan
+A design record that changes after its experiment has run must say so in itself. When the
+last ledger line of an experiment carries a design hash other than the current one, `run`
+refuses unless the record has a section `## Changes` with a line of the form
+`- YYYY-MM-DD amendment|deviation <first 12 characters of the earlier hash>: rationale`,
+the rationale not empty. `plan_problems` returns that requirement, quoting the hash to
+cite, or nothing. `amendment` is a change made before the results it affects were seen,
+`deviation` one made after; the record of the earlier plan stays identifiable by its hash.
+
+Source: Willroth & Atherton 2024 (deviation table: what was planned, what changed, why, when relative to the data); Nygard 2011 (a decision record names the one it supersedes); SPIRIT 2025 (dated amendments)
+Code: `harness.runner.plan_problems`, `harness.runner.run`

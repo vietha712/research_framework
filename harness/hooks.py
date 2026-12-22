@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import re
 import tempfile
+import time
 from pathlib import Path
 
-from harness import flow, observe, runner
+from harness import flow, observe, project, runner
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 GUARDED = r"(results/|paper/generated/|protocol/FROZEN\.sha256)"
@@ -23,6 +24,7 @@ SKILLS = (("experiments/", "run-experiment"), ("spec/", "write-code"), ("tests/"
           ("VISION.md", "research-vision"), ("protocol/", "research-vision"))
 
 
+NOT_A_REQUEST = re.compile(r"<task-notification>|\[SYSTEM NOTIFICATION")
 ROUTES = (
     ("brainstorm", r"brainstorm|what if|could we|\bideas?\b|new direction|follow-up paper|work on next"),
     ("survey", r"survey|related work|prior work|novelty|literature|baselines?\b|datasets?\b|citation|been done"),
@@ -37,7 +39,39 @@ ROUTES = (
 
 def route(prompt: str) -> list:
     """The skills whose pattern the prompt matches, in the order of the flow."""
+    if NOT_A_REQUEST.search(prompt):
+        return []
     return [skill for skill, pattern in ROUTES if re.search(pattern, prompt, re.I)]
+
+
+QUANTITY = re.compile(r"(?<![\w./-])(\d+\.\d+|\d+(?=\s?%))(?![\w.]*\d)(\s?%)?")
+PATHS = re.compile(r"\S+\.[a-z]{2,5}(:\d+)?\b|#\S+")
+REVIEWED = ("spec", "tests", "design")
+COOLDOWN_SECONDS = 60
+MAX_ROUTED = 3
+
+
+def _located(token: str, percent: bool, known: set) -> bool:
+    digits = len(token.partition(".")[2])
+    return any(round(k, digits) == float(token) or (percent and round(k * 100, digits) == float(token)) for k in known)
+
+
+def handover(message: str, root: Path) -> list:
+    """What the last message of a turn, and the work behind it, still lack before they are handed over."""
+    protocol, results, _ = flow._paths(root)
+    proto = json.loads(protocol.read_text()) if protocol.exists() else {}
+    stems = {p.stem for p in results.glob("*.json")} | {p.stem for p in (root / "design").glob("*.md")}
+    names = stems | {s.split("_")[0] for s in stems} | set(proto.get("hypotheses", {})) | set(proto.get("gates", {}))
+    subject = re.compile(r"\b(" + "|".join(map(re.escape, sorted(names))) + r")\b", re.I) if names else None
+    claims = [line for line in message.splitlines() if subject and subject.search(line)
+              and QUANTITY.search(PATHS.sub("", line))]
+    known = runner._numbers(proto).union(*(runner._numbers(json.loads(p.read_text())) for p in results.glob("*.json")))
+    out = [f"`{m[0]}{m[1].strip()}` in \"{line.strip()[:80]}\" is in no result file and not in the protocol"
+           for line in claims for m in QUANTITY.findall(PATHS.sub("", line)) if not _located(m[0], bool(m[1]), known)]
+    if claims and not re.search(r"results/\w+\.json", message):
+        out.append("the message states results and names no `results/<name>.json`; quote `python -m harness report`")
+    touched = runner._git("status", "--porcelain", "--", *runner.config(root)["code"], *REVIEWED)
+    return out + (project.check(root) if touched else [])
 
 
 def _answer(**fields) -> str:
@@ -83,8 +117,21 @@ def respond(event: dict, root: Path) -> str:
     kind, tool = event.get("hook_event_name"), event.get("tool_name")
     if kind == "SessionStart":
         return flow.status(root)
+    recent = Path(tempfile.gettempdir()) / f"harness-{event.get('session_id')}-stop"
+    cooling = (bool(event.get("session_id")) and recent.exists()
+               and time.time() - recent.stat().st_mtime < COOLDOWN_SECONDS)
+    if kind == "Stop" and not event.get("stop_hook_active") and not cooling:
+        lacking = handover(event.get("last_assistant_message", ""), root)
+        if lacking:
+            recent.touch()
+        reason = ("Not ready to hand over. Fix each item or say plainly that it is open, with its location:\n- "
+                  + "\n- ".join(lacking[:12]))
+        return json.dumps({"decision": "block", "reason": reason}) + "\n" if lacking else ""
     if kind == "UserPromptSubmit":
         skills = route(event.get("prompt", ""))
+        if len(skills) > MAX_ROUTED:
+            return (f"Skill router (harness): this request touches {len(skills)} stages. Run `python -m harness "
+                    "status`, name the stage the request is at, and load that stage's skill first.\n")
         return (f"Skill router (harness): this request matches {', '.join(f'`{s}`' for s in skills)}. Load each "
                 "with the Skill tool before any other tool call and follow it. `python -m harness status` says "
                 "which stage each experiment has proof for.\n") if skills else ""

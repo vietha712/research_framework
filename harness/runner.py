@@ -129,6 +129,20 @@ def ledger_problems(results: Path) -> list:
             if json.loads(line).get("previous") != (_sha(lines[i - 1].encode()) if i else "")]
 
 
+def plan_problems(root: Path, results: Path, name: str) -> list:
+    """What the design record of `name` owes when it differs from the one its last run was made under."""
+    history = runs(results, name)
+    earlier = history[-1]["design_sha256"] if history else ""
+    record = root / "design" / f"{name}.md"
+    if not earlier or earlier == _design_sha(root, name):
+        return []
+    section = (record.read_text() if record.exists() else "").partition("\n## Changes")[2].partition("\n## ")[0]
+    entry = rf"^- \d{{4}}-\d{{2}}-\d{{2}} (amendment|deviation) {earlier[:12]}: \S"
+    return [] if re.search(entry, section, re.M) else [
+        f"{name}: design changed since its last run; add to `## Changes` in design/{name}.md a line "
+        f"`- YYYY-MM-DD amendment|deviation {earlier[:12]}: rationale`"]
+
+
 def _execute(name: str, module, proto: dict, root: Path, results: Path) -> tuple:
     """The cleaned payload of one execution and the listed inputs it opened; raises on a breach of HAR-17 or HAR-20."""
     cfg = config(root)
@@ -161,6 +175,8 @@ def run(name: str, protocol: Path, results: Path) -> Path:
         raise ValueError(f"{name}: RUN_KIND must be one of {RUN_KINDS}")
     if module.DATA_KIND not in DATA_KINDS:
         raise ValueError(f"{name}: DATA_KIND must be one of {DATA_KINDS}")
+    if plan_problems(root, results, name):
+        raise PermissionError(plan_problems(root, results, name)[0])
     splits = root / config(root)["splits"] if config(root).get("splits") else None
     inputs = {str(path): _sha((root / path).read_bytes()) for path in getattr(module, "INPUTS", ())}
     payload, opened = _execute(name, module, json.loads(protocol.read_text()), root, results)

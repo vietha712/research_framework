@@ -347,6 +347,7 @@ def test_check_reports_every_kind_of_problem(toy):
     assert project.check(toy) == [
         "lib.mod.f: in no spec item",
         *[f"second: design has no {s}" for s in trace.DESIGN_SECTIONS], "second: Question names no protocol hypothesis",
+        *[f"lib/noisy.py:{2 * i + 1}: comment explains the code: # note {i}" for i in range(10)],
         "lib/noisy.py: comment share 0.50 over 0.3",
         ".github/workflows/check.yml: differs from the installed harness, run `python -m harness init`"]
 
@@ -795,7 +796,7 @@ def test_hooks_start_from_status_and_refuse_edits_that_skip_a_stage(toy):
                               "tool_input": {"file_path": str(toy / path)}}, toy)
 
     assert hooks.respond({"hook_event_name": "SessionStart", "source": "compact"}, toy) == flow.status(toy)
-    assert hooks.respond({"hook_event_name": "Stop"}, toy) == ""
+    assert hooks.respond({"hook_event_name": "PostToolUse"}, toy) == ""
     for path in ("results/toy.json", "results/ledger.jsonl", "paper/generated/numbers.tex", "protocol/FROZEN.sha256"):
         assert _decision(edit(path, "Write")) == "deny"
     refusal = json.loads(edit("experiments/new.py", "Write"))["hookSpecificOutput"]
@@ -851,10 +852,10 @@ def test_install_merges_hooks_and_keeps_the_projects_own(tmp_path):
     project.install(tmp_path)
     merged = json.loads((tmp_path / ".claude/settings.json").read_text())["hooks"]
     template = json.loads((project.TEMPLATES / "dot-claude/settings.json").read_text())["hooks"]
-    assert merged["PreToolUse"] == [own, *template["PreToolUse"]] and merged["Stop"] == [own]
+    assert merged["PreToolUse"] == [own, *template["PreToolUse"]] and merged["Stop"] == [own, *template["Stop"]]
     assert merged["SessionStart"] == template["SessionStart"]
     assert [group["matcher"] for group in template["PreToolUse"]] == ["Edit,Write,MultiEdit,NotebookEdit", "Bash"]
-    assert set(template) == {"SessionStart", "UserPromptSubmit", "PreToolUse"}
+    assert set(template) == {"SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"}
     assert all("-m harness hook" in group["hooks"][0]["command"] for groups in template.values() for group in groups)
     assert project.install(tmp_path) == [] and project.stale(tmp_path) == []
 
@@ -862,21 +863,22 @@ def test_install_merges_hooks_and_keeps_the_projects_own(tmp_path):
 @pytest.mark.spec("HAR-26")
 def test_report_quotes_the_result_file(fake_run, toy, monkeypatch):
     assert flow.report(toy, "toy") == (
-        "Experiment: toy, data: real, run: confirmatory, verify (no rerun): pass\n"
-        "Verdict H1: supported (0.25 >= hypotheses.H1.min = 0.2, n=40)\n"
-        "Control chance (binomial): expected=0.1, hits=10, n=100, holds\n"
-        "Control oracle (min): value=1.0, holds\n"
-        "Control placebo (zero_mean): mean=0.0, se=0.1, holds\n"
-        "Inputs: 1 listed, 1 opened during the run; runs in the ledger: 1\n")
+        "Experiment: toy, data: real, run: confirmatory, verify (no rerun): pass [results/toy.json#/manifest]\n"
+        "Verdict H1: supported (0.25 >= hypotheses.H1.min = 0.2, n=40) [results/toy.json#/payload/evidence/H1]\n"
+        "Control chance (binomial): expected=0.1, hits=10, n=100, holds [results/toy.json#/payload/controls/0]\n"
+        "Control oracle (min): value=1.0, holds [results/toy.json#/payload/controls/1]\n"
+        "Control placebo (zero_mean): mean=0.0, se=0.1, holds [results/toy.json#/payload/controls/2]\n"
+        "Inputs: 1 listed, 1 opened during the run; runs in the ledger: 1 [results/toy.json#/manifest/inputs_read]\n")
     payload = {"verdicts": {"H1": {"arm": "refuted"}}, "controls": [{**CONTROLS[1], "value": 0.5}]}
     monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy, "pilot", payload)})
     runner.run("toy", toy / "protocol/protocol.json", toy / "results")
     assert flow.report(toy, "toy") == (
         "Experiment: toy, data: real, run: pilot, verify (no rerun): fail: no binomial control; "
-        "no zero_mean control; control oracle\n"
-        "Verdict H1/arm: refuted (stated by the experiment, no evidence entry)\n"
-        "Control oracle (min): value=0.5, FAILS\n"
-        "Inputs: 1 listed, 1 opened during the run; runs in the ledger: 2\n"
+        "no zero_mean control; control oracle [results/toy.json#/manifest]\n"
+        "Verdict H1/arm: refuted (stated by the experiment, no evidence entry) "
+        "[results/toy.json#/payload/verdicts/H1/arm]\n"
+        "Control oracle (min): value=0.5, FAILS [results/toy.json#/payload/controls/0]\n"
+        "Inputs: 1 listed, 1 opened during the run; runs in the ledger: 2 [results/toy.json#/manifest/inputs_read]\n"
         "Not evidence: a pilot backs no claim\n")
 
 
@@ -904,6 +906,7 @@ def test_command_line_prints_status_report_and_hook_answers(fake_run, toy, monke
     ("should we move the G1 threshold", ["research-vision"]),
     ("design the experiment, then run it and report the results", ["design", "run-experiment", "verify-results"]),
     ("thanks, commit that", []),
+    ("<task-notification> the experiment run finished, results and paper numbers </task-notification>", []),
 ])
 def test_router_names_the_skills_a_prompt_matches(toy, prompt, skills):
     assert hooks.route(prompt) == skills
@@ -953,3 +956,96 @@ def test_typed_numbers_are_protocol_values_or_declared(fake_run, toy):
                                                       "100": "definition"}))
     assert _failed(runner.verify(protocol, results, claims, rerun=False)) == [
         f"main.tex: typed number {n} is neither a protocol value nor declared in typed.json" for n in ("0.83", "61")]
+
+
+@pytest.mark.spec("HAR-10")
+def test_comment_problems_keep_pins_and_directives_only():
+    code = ('"""One line."""\n'
+            "x = 1  # [SWS_IdsM_00503] [MET-7]\n"
+            "y = 2  # noqa: E501\n"
+            "# the next line doubles x\n"
+            "z = x * 2  # doubled\n"
+            'def f():\n    """First line.\n\n    More.\n    """\n'
+            's = "# not a comment"\n')
+    assert trace.comment_problems(code) == [
+        "4: comment explains the code: # the next line doubles x", "5: comment explains the code: # doubled",
+        "7: docstring longer than one line"]
+
+
+@pytest.mark.spec("HAR-10", "HAR-14")
+def test_check_points_at_the_line_of_an_explanatory_comment(toy):
+    project.install(toy)
+    (toy / "experiments/toy.py").write_text(TOY + "LIMIT = 3  # three, because of the grid\n")
+    line = len(TOY.splitlines()) + 1
+    assert project.check(toy) == [f"experiments/toy.py:{line}: comment explains the code: # three, because of the grid"]
+
+
+@pytest.mark.spec("HAR-25")
+def test_handover_blocks_numbers_without_a_location_and_unchecked_work(fake_run, toy, monkeypatch):
+    def stop(message, active=False):
+        return hooks.respond({"hook_event_name": "Stop", "stop_hook_active": active,
+                              "last_assistant_message": message}, toy)
+
+    located = "toy: H1 supported, effect 0.25 (25%) against 0.2, from results/toy.json"
+    assert hooks.handover(located, toy) == [] and stop(located) == ""
+    assert hooks.handover("Refactored the loader in 0.4 s; ruff 0.17.7 is clean.", toy) == []
+    assert hooks.handover("see experiments/toy.py:12 and design/toy.md for H1", toy) == []
+    invented = "H1 is supported with an effect of 0.31, about 31% over chance.\nNothing else changed."
+    assert hooks.handover(invented, toy) == [
+        '`0.31` in "H1 is supported with an effect of 0.31, about 31% over chance." '
+        "is in no result file and not in the protocol",
+        '`31%` in "H1 is supported with an effect of 0.31, about 31% over chance." '
+        "is in no result file and not in the protocol",
+        "the message states results and names no `results/<name>.json`; quote `python -m harness report`"]
+    answer = json.loads(stop(invented))
+    assert answer["decision"] == "block" and "`0.31`" in answer["reason"]
+    assert stop(invented, active=True) == ""
+    cooled = {"hook_event_name": "Stop", "session_id": uuid.uuid4().hex, "last_assistant_message": invented}
+    assert hooks.respond(cooled, toy) != "" and hooks.respond(cooled, toy) == ""
+    monkeypatch.setattr(hooks, "COOLDOWN_SECONDS", 0)
+    assert hooks.respond(cooled, toy) != ""
+    project.install(toy)
+    (toy / "experiments/toy.py").write_text(TOY + "LIMIT = 3  # three, because of the grid\n")
+    assert hooks.handover("done", toy) == []
+    monkeypatch.setattr(runner, "_git", lambda *args: " M experiments/toy.py")
+    assert [p.split(":")[0] for p in hooks.handover("done", toy)] == ["experiments/toy.py"]
+
+
+@pytest.mark.spec("HAR-29")
+def test_a_changed_plan_needs_its_rationale_before_the_next_run(small_run):
+    protocol, results, _, path = small_run
+    toy = protocol.parents[1]
+    earlier = json.loads(path.read_text())["manifest"]["design_sha256"]
+    assert runner.plan_problems(toy, results, "toy") == [] and runner.plan_problems(toy, results, "absent") == []
+    record = toy / "design/toy.md"
+    record.write_text(DESIGN.replace("## Prediction\nH1 text.", "## Prediction\nH1, on the other grid."))
+    owed = (f"toy: design changed since its last run; add to `## Changes` in design/toy.md a line "
+            f"`- YYYY-MM-DD amendment|deviation {earlier[:12]}: rationale`")
+    assert runner.plan_problems(toy, results, "toy") == [owed]
+    with pytest.raises(PermissionError) as refusal:
+        runner.run("toy", protocol, results)
+    assert str(refusal.value) == owed
+    for line in (f"- 2026-12-22 amendment {earlier[:12]}:", f"- 2026-12-22 pivot {earlier[:12]}: better grid",
+                 "- 2026-12-22 amendment 000000000000: better grid", f"- amendment {earlier[:12]}: better grid"):
+        record.write_text(record.read_text().split("## Changes")[0] + f"## Changes\n{line}\n")
+        assert runner.plan_problems(toy, results, "toy") == [owed]
+    text = record.read_text().split("## Changes")[0]
+    record.write_text(text + f"## Changes\n- 2026-12-22 amendment {earlier[:12]}: the grid missed the regime\n")
+    assert runner.plan_problems(toy, results, "toy") == []
+    assert len(runner.runs(results, "toy")) == 1
+    runner.run("toy", protocol, results)
+    assert len(runner.runs(results, "toy")) == 2 and runner.plan_problems(toy, results, "toy") == []
+
+
+@pytest.mark.spec("HAR-25")
+def test_router_asks_for_the_stage_when_a_prompt_touches_many(toy):
+    prompt = "brainstorm an idea, survey it, design, implement, run, verify and write the paper"
+    assert len(hooks.route(prompt)) > hooks.MAX_ROUTED
+    answer = hooks.respond({"hook_event_name": "UserPromptSubmit", "prompt": prompt}, toy)
+    assert "python -m harness status" in answer and "`survey`" not in answer
+
+
+@pytest.mark.spec("HAR-13")
+def test_skills_stay_short():
+    for skill in sorted((project.TEMPLATES / "dot-claude/skills").glob("*/SKILL.md")):
+        assert len(skill.read_text().splitlines()) <= 60, skill.parent.name

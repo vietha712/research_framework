@@ -11,7 +11,11 @@ python -m harness verify            # every check, with the rerun
 python -m harness report [name]     # the text to quote
 ```
 
-* Quote `report`. A number that is not in its output is not stated.
+* Quote `report`, with the `[results/<name>.json#/...]` location each line ends in. A
+  number that is in no result file is not stated.
+* Before the turn ends a hook reads the last message and the work: a number beside an
+  experiment or hypothesis that is in no result file, results stated without a result
+  path, or a failing `check` on changed files sends the turn back.
 * Lead with refuted and not-tested verdicts.
 * A failing check is fixed by a rerun or reported. Never edit a result, loosen a tolerance
   or remove a check. A failing control means the metric or the data path is wrong: find

@@ -31,5 +31,8 @@ With `mlsec`, also `## Pitfalls` with P1 to P10 (Arp et al.).
 5. `python -m harness check`, then `/write-code`.
 
 * The same data cannot form a hypothesis and test it: pilots never read confirmatory inputs.
-* A change before results is an amendment; after them a deviation, logged in `VISION.md`.
+* A record changed after its experiment ran needs, under `## Changes`, the line the next
+  run asks for: date, `amendment` (before the affected results were seen) or `deviation`
+  (after), the hash of the earlier record, and the rationale. A deviation is also logged
+  in `VISION.md`. The run is refused without it.
 * A missing planned input is written as planned versus current.

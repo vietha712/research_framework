@@ -75,6 +75,7 @@ def check(root: Path) -> list:
     out += trace.design_problems(root, set(proto.get("hypotheses", {})) | set(proto.get("gates", {})))
     for path in sorted(p for d in cfg["code"] for p in (root / d).rglob("*.py")):
         text = path.read_text()
+        out += [f"{path.relative_to(root)}:{problem}" for problem in trace.comment_problems(text)]
         if len([line for line in text.splitlines() if line.strip()]) >= MIN_LINES:
             share = trace.comment_share(text)
             if share > cfg["max_comment_share"]:

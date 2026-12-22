@@ -21,7 +21,10 @@ description: Write or change library and harness code in this repo so that it st
    now stale: rerun before reporting a number.
 
 * If code and spec disagree, find out which is wrong; never bend a test expectation to the output.
-* One-line docstrings; comment only a non-obvious reason or a clause id; no dead code.
+* The code is the document. The only comments are pins (`# [MET-7]`, a clause id) and tool
+  directives; docstrings are one line. A reason goes in the name, the spec item or the
+  design record, where something checks it. `harness check` lists each offender by line.
+* No dead code, no option without a caller.
 * A helper outside the contract starts with `_`. Ids are never reused.
 * The trace proves a link, not an adequate test: test more than one operating point.
 * The harness is changed in the framework repository, not here.

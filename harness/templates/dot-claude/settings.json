@@ -57,6 +57,17 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && PY=.venv/bin/python && { [ -x \"$PY\" ] || PY=python; } && \"$PY\" -m harness hook",
+            "timeout": 60
+          }
+        ]
+      }
     ]
   }
 }

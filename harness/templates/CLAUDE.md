@@ -54,8 +54,14 @@ refused: the module of an experiment cannot be written before its design record 
 * Code is spec-anchored: a public function or class in a package listed under
   `[tool.harness] spec` in `pyproject.toml` needs an item in `spec/` and a test marked with
   the item's id. Spec first, then test, then code.
-* Code: no comments that restate the code or the spec; one-line docstrings; no dead code,
-  no unused options. `harness check` enforces the comment limit.
+* The code is the document: no comment explains code. Only pins (`# [ID]`) and tool
+  directives are comments, docstrings are one line, no dead code, no unused options.
+  `harness check` lists every other comment by file and line.
+* Evidence is cited by location: a result as `results/<name>.json#/...`, code as
+  `path:line`. A hook checks the last message of a turn and the changed files before the
+  work is handed over.
+* A plan that changes after its experiment ran records the date, the earlier plan's hash
+  and the rationale under `## Changes` in the design record; the next run is refused without it.
 * Do not add planning or status documents. Direction goes in `VISION.md`, experiment
   designs in `design/`, behaviour in `spec/`, numbers in `results/`, claims in
   `paper/claims.json`.

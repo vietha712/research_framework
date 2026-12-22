@@ -80,6 +80,21 @@ def design_problems(root: Path, hypotheses) -> list:
             for problem in _record_problems(root, path.stem, hypotheses)]
 
 
+PIN = re.compile(r"#\s*(\[[\w.:-]+\]\s*)+|#\s*(noqa|type:|pragma)\b.*")
+
+
+def comment_problems(text: str) -> list:
+    """`line: text` for every comment that is not a pin or a directive and every docstring over one line."""
+    out = []
+    for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        if tok.type == tokenize.COMMENT and not PIN.fullmatch(tok.string):
+            out.append(f"{tok.start[0]}: comment explains the code: {tok.string[:60]}")
+        is_doc = tok.type == tokenize.STRING and tok.line.lstrip().startswith(('"""', "'''"))
+        if is_doc and tok.end[0] > tok.start[0]:
+            out.append(f"{tok.start[0]}: docstring longer than one line")
+    return out
+
+
 def comment_share(text: str) -> float:
     """Lines carrying a comment or docstring, as a share of the non-blank lines."""
     code = [line for line in text.splitlines() if line.strip()]

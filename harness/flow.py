@@ -87,21 +87,24 @@ def report(root: Path, name: str) -> str:
     checks = runner.assess(protocol, results, claims, rerun=False)[0]
     held = {label.split(": ", 1)[1]: ok for label, ok, _ in checks if label.startswith(name + ":")}
     failed = [label for label, ok in held.items() if not ok]
+    at = f"results/{name}.json#"
     lines = [f"Experiment: {name}, data: {man['data_kind']}, run: {man.get('run_kind')}, "
-             f"verify (no rerun): {'fail: ' + '; '.join(failed) if failed else 'pass'}"]
+             f"verify (no rerun): {'fail: ' + '; '.join(failed) if failed else 'pass'} [{at}/manifest]"]
     for path, verdict in runner._leaves(payload["verdicts"]):
         leaf = runner._lookup(payload.get("evidence", {}), path)
-        basis = "stated by the experiment, no evidence entry"
+        basis, where = "stated by the experiment, no evidence entry", "verdicts"
         if isinstance(leaf, dict) and "op" in leaf:
+            where = "evidence"
             basis = (f"{_number(leaf.get('value'))} {leaf['op']} {'.'.join(leaf['threshold'])} = "
                      f"{runner._lookup(proto, leaf['threshold'])}, n={leaf.get('n')}")
-        lines.append(f"Verdict {'/'.join(path)}: {verdict} ({basis})")
-    for control in payload.get("controls", []):
+        lines.append(f"Verdict {'/'.join(path)}: {verdict} ({basis}) [{at}/payload/{where}/{'/'.join(path)}]")
+    for index, control in enumerate(payload.get("controls", [])):
         numbers = ", ".join(f"{k}={v}" for k, v in sorted(control.items()) if k not in ("name", "kind"))
-        lines.append(f"Control {control['name']} ({control['kind']}): {numbers}, "
-                     f"{'holds' if held.get('control ' + control['name']) else 'FAILS'}")
+        holds = "holds" if held.get("control " + control["name"]) else "FAILS"
+        lines.append(f"Control {control['name']} ({control['kind']}): {numbers}, {holds} "
+                     f"[{at}/payload/controls/{index}]")
     lines.append(f"Inputs: {len(man.get('inputs', {}))} listed, {len(man.get('inputs_read', []))} opened during the "
-                 f"run; runs in the ledger: {len(runner.runs(results, name))}")
+                 f"run; runs in the ledger: {len(runner.runs(results, name))} [{at}/manifest/inputs_read]")
     limits = [text for flag, text in ((man["data_kind"] == "synthetic", "synthetic data shows the machinery works"),
                                       (man.get("run_kind") == "pilot", "a pilot backs no claim")) if flag]
     return "\n".join(lines + (["Not evidence: " + "; ".join(limits)] if limits else [])) + "\n"
