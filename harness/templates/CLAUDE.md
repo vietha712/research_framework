@@ -37,6 +37,9 @@ refused: the module of an experiment cannot be written before its design record 
 .venv/bin/python -m harness run [name]        # the only way a result file is written
 .venv/bin/python -m harness verify            # must pass before any number is reported
 .venv/bin/python -m harness report [name]     # the text to quote when a result is reported
+.venv/bin/python -m harness refs              # every DOI and arXiv id resolves to its cited title (network)
+.venv/bin/python -m harness power             # what each protocol rule can resolve with its min_n
+.venv/bin/python -m harness freeze            # fix protocol, vision, splits and designs by hash
 .venv/bin/python -m harness paper             # the only way paper/generated/ is written
 ```
 

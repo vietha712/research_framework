@@ -80,8 +80,10 @@ Code: `harness.runner.render_numbers`, `harness.runner.export`, `harness.runner.
 and exits non-zero if any fails, `paper` writes the macro file, `init` installs the managed
 files (HAR-13) into the current directory, `check` prints every problem of HAR-14 and
 exits non-zero if there is one, `status` prints the stage of every experiment (HAR-24),
-`report [name]` prints the report of one result or of all (HAR-26), and `hook` answers
-the hook event on standard input (HAR-25). All but `init` act on the project root of HAR-12. Started from
+`report [name]` prints the report of one result or of all (HAR-26), `hook` answers
+the hook event on standard input (HAR-25), `refs` prints every reference problem of HAR-32
+and exits non-zero if there is one, `power` prints what each protocol rule can resolve
+(HAR-33), and `freeze` writes the preregistration snapshot (HAR-36). All but `init` act on the project root of HAR-12. Started from
 the command line with `PYTHONHASHSEED`, `TZ` or `LC_ALL` other than `0`, `UTC` and `C`, the
 harness starts itself again with those values, so hashing order, time zone and locale are
 the same in every run and rerun.
@@ -156,7 +158,10 @@ Code: `harness.project.install`, `harness.project.stale`
 packages, every incomplete design record (HAR-11) against the hypotheses and gates of
 `protocol/protocol.json`, every explanatory comment and every code file over the comment limit (HAR-10), every stale
 managed file (HAR-13), every import of the harness from the project's code directories
-(`harness_imports`: code that can reach the watcher can switch it off), when `[tool.harness]` names a `vision` file, every problem of
+(`harness_imports`: code that can reach the watcher can switch it off), every protocol key
+that the vision file or a design record names and the protocol lacks (HAR-35), every
+bibliography entry without an identifier (HAR-32), every rule whose `min_n` cannot resolve
+its `min_effect` (HAR-33), when `[tool.harness]` names a `vision` file, every problem of
 that file (HAR-16), when `[tool.harness]` names a `splits` file, every split problem
 (HAR-17), and when `[tool.harness]` sets `mlsec = true`, every pitfall-audit problem in
 `design/` (HAR-19).
@@ -363,8 +368,8 @@ print:
   `VISION.md` and `protocol/` to `research-vision`. An allowed edit to the module of an
   experiment that has run gets `additionalContext` quoting the `## Changes` line its next
   run will need (HAR-29).
-* `PreToolUse` for `Bash`: a `deny` decision when the command names one of the three
-  guarded locations together with a redirection or a command that writes, moves or
+* `PreToolUse` for `Bash`: a `deny` decision when the command names one of the
+  guarded locations (the three above and `design/reviews/`) together with a redirection or a command that writes, moves or
   deletes files, or names a skill or cooldown record of this hook, unless that part of
   the command starts a `harness` command (text after `#` does not count); when a part of it starts a
   `harness run` and `run-experiment` was not invoked, or a `harness paper` and
@@ -376,6 +381,7 @@ print:
   a Markdown file under `design/`, `research_notes/` or `docs/`, or `VISION.md`, its style
   findings (HAR-31). For `Bash` after
   `harness run <name>`: the report of that result (HAR-26), to be quoted.
+* `SubagentStop` of the `design-reviewer` agent: the review is recorded (HAR-34).
 * `Stop` and `SubagentStop`, unless the event says a stop hook is already active or this session was sent
   back less than 60 seconds ago (the flag alone is not reliable when other hook output
   comes between two stops): a `block` decision whose
@@ -479,3 +485,71 @@ sentence.
 
 Source: ASD-STE100 Simplified Technical English (rule 5.1: descriptive sentences of at most 25 words; no contractions; approved words used in one meaning); the author's instruction of 2026-12-22
 Code: `harness.style.problems`
+
+## HAR-32 References resolve to what they are cited as
+`entries` parses a BibTeX text into the fields of each entry. `problems` reports every
+entry of `paper/refs.bib` that has no `doi`, `eprint` or `url`; `check` includes it.
+`doi_title` asks the DOI handle service whether a DOI exists, whatever its registration
+agency, and Crossref for its title and subtitle; it returns the title, an empty text when
+the DOI exists and Crossref does not hold it, or nothing when the DOI does not exist. A
+DOI copied from a link is also tried without a trailing version, `.full`, `.pdf` or
+`/text`. `arxiv_titles` asks arXiv once for all identifiers and returns the title of each
+one it knows. `overlap` is the share of words two titles have in common, case and
+punctuation ignored. `online_problems` reports a bibliography entry whose identifier does
+not resolve or whose registered title overlaps the cited one by less than 0.6, and every
+DOI or arXiv id in a note under `research_notes/` that does not resolve. A registry that
+cannot be reached is reported as such and never as an identifier that does not resolve.
+It needs the network, so it is the `refs` command and not part of `check`.
+
+Source: the `survey` and `write-paper` skills (no reference from memory; every entry resolves); RefChecker (markrussinovich/refchecker); Crossref REST API and arXiv API
+Code: `harness.refs.entries`, `harness.refs.problems`, `harness.refs.doi_title`, `harness.refs.arxiv_titles`, `harness.refs.overlap`, `harness.refs.online_problems`
+
+## HAR-33 The planned sample can resolve the planned effect
+A protocol rule may state `min_effect`, the smallest difference from the threshold that
+matters. `rule_problems` reports every hypothesis or gate without a well-formed rule
+(HAR-22) and, for a threshold `t` strictly between 0 and 1, every rule whose `min_n` is
+below `ceil(1.96^2 * t * (1 - t) / min_effect^2)`, the number of units at which the 95%
+normal half-width of a proportion at the threshold equals `min_effect`; the message states
+that number. `power` prints, per rule, the operator, the threshold, `min_n` and the
+half-width `1.96 * sqrt(t * (1 - t) / min_n)`, followed by the problems.
+
+Source: the `design` skill, item 12 (smallest effect of interest; an under-powered null is `not_tested`); Arp et al., USENIX Security 2022 (P7, P8); Lakens 2022, "Sample Size Justification"
+Code: `harness.runner.rule_problems`, `harness.flow.power`
+
+## HAR-34 Independent review of a design
+The harness installs an agent, `design-reviewer`, that can read and search but not write,
+starts without the author's context, and ends its answer with `Experiment: <name>` and
+`Verdict: accept` or `Verdict: revise`. When that agent stops, the hook writes
+`design/reviews/<name>.md`: the hash of the design record as reviewed (HAR-23), the
+verdict, and the review. An answer without the two lines, or naming no existing record,
+is sent back. The record is written by the hook, not by an agent, and edits to
+`design/reviews/` are denied. `review_problems` reports a design without a review, one
+that changed after its review, and one whose review says `revise`. `run` refuses a
+confirmatory experiment while `review_problems` reports anything.
+
+Source: Anthropic, harness design for long-running applications (self-review skews positive); obra/superpowers `requesting-code-review` (a reviewer with fresh context, file and line per finding); Registered Reports (stage 1 review of the plan before data)
+Code: `harness.runner.review_problems`, `harness.hooks.respond`, `harness.runner.run`
+
+## HAR-35 Protocol keys named in the plan exist
+`protocol_links` reads the vision file and every design record and reports, as
+`file:line`, each back-quoted dotted name whose first part is a top-level key, a
+hypothesis or a gate of the protocol and whose remaining parts do not lead to a value
+there. A threshold that the plan names and the protocol does not hold is therefore found
+before a run, not after.
+
+Source: review of 2026-12-22 (the design gate read headings only); the `design` skill (thresholds are named from the protocol, not repeated)
+Code: `harness.trace.protocol_links`
+
+## HAR-36 Freeze
+`frozen_files` returns the SHA-256 of the protocol, the vision file, the splits file when
+the project has one, and every design record (its `## Changes` section left out), the
+protocol first. `freeze_problems` returns what stands in the way of a frozen plan: every
+problem of `check`, every problem of `rule_problems`, every `review_problems` of an
+experiment whose run kind is `confirmatory`, and an existing frozen file. `freeze` writes
+`protocol/FROZEN.sha256`, one `<hash>  <path>` line per file, and raises with the list
+when there is a problem. Once the file exists, `assess` fails `frozen: <path> unchanged`
+for every listed file whose hash differs, beside the protocol check of HAR-3. The file is
+hook-guarded and is committed; the commit is what dates it.
+
+Source: OSF registrations and AsPredicted (a frozen, time-stamped plan); VISION.md gate table (protocol frozen before confirmatory runs)
+Code: `harness.runner.frozen_files`, `harness.runner.freeze_problems`, `harness.runner.freeze`, `harness.runner.assess`

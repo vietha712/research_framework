@@ -28,6 +28,8 @@ CONTROL_KINDS = ("binomial", "min", "zero_mean")
 OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 LEDGER = "ledger.jsonl"
 TYPED = "typed.json"
+FROZEN = "FROZEN.sha256"
+COMMANDS = ["init", "check", "run", "verify", "paper", "status", "report", "hook", "refs", "power", "freeze"]
 PINNED = {"PYTHONHASHSEED": "0", "TZ": "UTC", "LC_ALL": "C"}
 NUMBER = re.compile(r"\\num\{\s*(-?\d+(?:\.\d+)?)\s*\}"
                     r"|(?<![\w.\\{/-])(\d+\.\d+)(?![\w}.]|\\[a-z])|(\d+(?:\.\d+)?)\s*\\%")
@@ -178,6 +180,67 @@ def _owed(record: Path, name: str, what: str, earlier: str, current: str) -> lis
         f"`- YYYY-MM-DD amendment|deviation {earlier[:12]}: rationale`"]
 
 
+REVIEWS = "design/reviews"
+Z_95 = 1.96
+
+
+def review_problems(root: Path, name: str) -> list:
+    """What the independent review of the design of `name` lacks: a record, of the current plan, that accepts it."""
+    record = root / REVIEWS / f"{name}.md"
+    head = dict(re.findall(r"^(Reviewed|Verdict): (\S+)$", record.read_text(), re.M)) if record.exists() else {}
+    if not head:
+        return [f"{name}: no independent review of its design; start the design-reviewer agent on it"]
+    if head.get("Reviewed") != _design_sha(root, name):
+        return [f"{name}: its design changed after the review; have it reviewed again"]
+    return [] if head.get("Verdict") == "accept" else [f"{name}: the review of its design says {head.get('Verdict')}"]
+
+
+def rule_problems(proto: dict) -> list:
+    """Hypotheses and gates of the protocol without a well-formed rule, or whose `min_n` cannot resolve `min_effect`."""
+    out = []
+    for ident, entry in sorted({**proto.get("hypotheses", {}), **proto.get("gates", {})}.items()):
+        try:
+            _, threshold, min_n = rule_of(entry)
+        except ValueError as problem:
+            out.append(f"protocol: {ident}: {problem}")
+            continue
+        effect = entry["rule"].get("min_effect")
+        if _quantity(effect) and effect > 0 and 0 < threshold < 1:
+            needed = math.ceil(Z_95 ** 2 * threshold * (1 - threshold) / effect ** 2)
+            if min_n < needed:
+                out.append(f"protocol: {ident}: min_n {min_n} cannot resolve an effect of {effect} at threshold "
+                           f"{threshold}; at least {needed} units are needed")
+    return out
+
+
+def frozen_files(root: Path) -> dict:
+    """The SHA-256 of every file a preregistration fixes, by path: protocol first, then vision, splits and designs."""
+    cfg = config(root)
+    fixed = ["protocol/protocol.json", cfg.get("vision", "VISION.md"), cfg.get("splits", "")]
+    hashes = {path: _sha((root / path).read_bytes()) for path in fixed if (root / path).is_file()}
+    designs = sorted(p.stem for p in (root / "design").glob("*.md"))
+    return {**hashes, **{f"design/{name}.md": _design_sha(root, name) for name in designs}}
+
+
+def freeze_problems(root: Path) -> list:
+    """What stands between the project and a frozen plan."""
+    protocol = root / "protocol/protocol.json"
+    confirmatory = [name for name, module in sorted(registry().items()) if module.RUN_KIND == "confirmatory"]
+    out = project.check(root) + rule_problems(json.loads(protocol.read_text()))
+    out += [problem for name in confirmatory for problem in review_problems(root, name)]
+    return out + (["protocol: already frozen"] if protocol.with_name(FROZEN).exists() else [])
+
+
+def freeze(root: Path) -> Path:
+    """Write the hashes of the plan to the frozen file; raises when `freeze_problems` finds anything."""
+    found = freeze_problems(root)
+    if found:
+        raise PermissionError("not frozen:\n- " + "\n- ".join(found))
+    target = root / "protocol" / FROZEN
+    target.write_text("".join(f"{sha}  {path}\n" for path, sha in frozen_files(root).items()))
+    return target
+
+
 def _execute(name: str, module, proto: dict, root: Path, results: Path) -> tuple:
     """The cleaned payload of one execution and the listed inputs it opened; raises on a breach of HAR-17 or HAR-20."""
     cfg = config(root)
@@ -213,8 +276,10 @@ def run(name: str, protocol: Path, results: Path) -> Path:
         raise ValueError(f"{name}: RUN_KIND must be one of {RUN_KINDS}")
     if module.DATA_KIND not in DATA_KINDS:
         raise ValueError(f"{name}: DATA_KIND must be one of {DATA_KINDS}")
-    if plan_problems(root, results, name):
-        raise PermissionError("; ".join(plan_problems(root, results, name)))
+    owed = plan_problems(root, results, name) + (review_problems(root, name) if module.RUN_KIND == "confirmatory"
+                                                   else [])
+    if owed:
+        raise PermissionError("; ".join(owed))
     splits = root / config(root)["splits"] if config(root).get("splits") else None
     inputs = {str(path): _sha((root / path).read_bytes()) for path in getattr(module, "INPUTS", ())}
     payload, opened = _execute(name, module, json.loads(protocol.read_text()), root, results)
@@ -372,9 +437,12 @@ def assess(protocol: Path, results: Path, claims: Path, rerun: bool = True) -> t
                "rules": {**proto["hypotheses"], **proto["gates"]}}
     experiments = registry()
     checks, docs, numbers = [], {}, {}
-    frozen = protocol.with_name("FROZEN.sha256")
+    frozen = protocol.with_name(FROZEN)
     if frozen.exists():
         checks.append(("protocol matches frozen hash", frozen.read_text().split()[0] == current["protocol"], ""))
+        now = frozen_files(root)
+        checks += [(f"frozen: {path} unchanged", now.get(path) == sha, "")
+                   for sha, path in (line.split(None, 1) for line in frozen.read_text().splitlines()[1:])]
     chain = ledger_problems(results)
     checks += [(problem, False, "") for problem in chain]
     for path in sorted(results.glob("*.json")):
@@ -492,11 +560,11 @@ def export(protocol: Path, results: Path, claims: Path) -> Path:
 
 
 def main(argv=None, root: Path | None = None) -> int:
-    from harness import flow, hooks
+    from harness import flow, hooks, refs
     if argv is None and any(os.environ.get(key) != value for key, value in PINNED.items()):
         os.execve(sys.executable, [sys.executable, "-m", "harness", *sys.argv[1:]], {**os.environ, **PINNED})
     ap = argparse.ArgumentParser(prog="python -m harness")
-    ap.add_argument("command", choices=["init", "check", "run", "verify", "paper", "status", "report", "hook"])
+    ap.add_argument("command", choices=COMMANDS)
     ap.add_argument("name", nargs="?")
     ap.add_argument("--no-rerun", action="store_true")
     args = ap.parse_args(argv)
@@ -512,6 +580,16 @@ def main(argv=None, root: Path | None = None) -> int:
     protocol, results, claims = root / "protocol/protocol.json", root / "results", root / "paper/claims.json"
     if args.command == "hook":
         print(hooks.respond(json.load(sys.stdin), root), end="")
+        return 0
+    if args.command == "refs":
+        problems = refs.problems(root) + refs.online_problems(root)
+        print("\n".join(problems) if problems else "every identifier resolves to its cited title")
+        return 1 if problems else 0
+    if args.command == "power":
+        print(flow.power(json.loads(protocol.read_text())), end="")
+        return 0
+    if args.command == "freeze":
+        print("wrote", freeze(root).relative_to(root))
         return 0
     if args.command == "status":
         print(flow.status(root), end="")

@@ -28,7 +28,13 @@ With `mlsec`, also `## Pitfalls` with P1 to P10 (Arp et al.).
 3. Write the record. New thresholds, grids and seeds are proposed for the protocol; the
    author owns `VISION.md` and the protocol.
 4. Could a refuted result be explained away afterwards? Then tighten Prediction or Outcomes.
-5. `python -m harness check`, then `/write-code`.
+5. `python -m harness check` and `python -m harness power`: the protocol rule of each
+   hypothesis (`op`, `threshold`, `min_n`, `min_effect`) must be able to resolve its effect.
+6. Start the `design-reviewer` agent with the experiment name. It has no part in the
+   writing; a hook records its verdict. A confirmatory run needs `accept` for the plan
+   as it stands.
+7. Then `/write-code`. Before the first confirmatory run, the author runs
+   `python -m harness freeze`.
 
 * The same data cannot form a hypothesis and test it: pilots never read confirmatory inputs.
 * A record changed after its experiment ran needs, under `## Changes`, the line the next

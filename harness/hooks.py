@@ -10,7 +10,8 @@ from pathlib import Path
 from harness import flow, observe, project, runner, style, trace
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
-GUARDED = r"(results/|paper/generated/|protocol/FROZEN\.sha256|harness-[\w-]+-(?:skill|stop))"
+GUARDED = r"(results/|paper/generated/|protocol/FROZEN\.sha256|design/reviews/|harness-[\w-]+-(?:skill|stop))"
+REVIEWER = "design-reviewer"
 HARNESS = re.compile(r"^(\S*/)?python[\d.]*(\s+-\w+)*\s+-m\s+harness\s+(\w+)")
 SHELL_WRITES = re.compile(
     rf">>?\s*[\"']?[^\s;|&>]*{GUARDED}"
@@ -176,6 +177,19 @@ def _after(event: dict, root: Path) -> str:
     return _answer(event, additionalContext="Fix before going on:\n- " + "\n- ".join(found[:20])) if found else ""
 
 
+def _record_review(message: str, root: Path) -> str:
+    head = dict(re.findall(r"^(Experiment|Verdict): (\S+)\s*$", message, re.M))
+    name, verdict = head.get("Experiment", ""), head.get("Verdict")
+    if not (root / "design" / f"{name}.md").exists() or verdict not in ("accept", "revise"):
+        reason = ("End the review with two lines, `Experiment: <name of an existing design record>` and "
+                  "`Verdict: accept` or `Verdict: revise`.")
+        return json.dumps({"decision": "block", "reason": reason}) + "\n"
+    record = root / runner.REVIEWS / f"{name}.md"
+    record.parent.mkdir(exist_ok=True)
+    record.write_text(f"Reviewed: {runner._design_sha(root, name)}\nVerdict: {verdict}\n\n{message.strip()}\n")
+    return ""
+
+
 def respond(event: dict, root: Path) -> str:
     """The text to print in answer to one hook event."""
     kind, tool = event.get("hook_event_name"), event.get("tool_name")
@@ -184,6 +198,8 @@ def respond(event: dict, root: Path) -> str:
     recent = _marker(event, "stop")
     cooling = (bool(event.get("session_id")) and recent.exists()
                and time.time() - recent.stat().st_mtime < COOLDOWN_SECONDS)
+    if kind == "SubagentStop" and event.get("agent_type") == REVIEWER:
+        return _record_review(event.get("last_assistant_message", ""), root)
     if kind in ("Stop", "SubagentStop") and not event.get("stop_hook_active") and not cooling:
         lacking = handover(event.get("last_assistant_message", ""), root)
         if lacking:

@@ -87,6 +87,21 @@ def _rule(proto: dict, ident: str) -> str:
     return f"protocol rule: {op} {threshold} with n of at least {min_n}"
 
 
+def power(proto: dict) -> str:
+    """One line per protocol rule: what its `min_n` can resolve when the threshold is a proportion."""
+    lines = []
+    for ident, entry in sorted({**proto["hypotheses"], **proto["gates"]}.items()):
+        try:
+            op, threshold, min_n = runner.rule_of(entry)
+        except ValueError as problem:
+            lines.append(f"{ident}: {problem}")
+            continue
+        width = runner.Z_95 * (threshold * (1 - threshold) / min_n) ** 0.5 if 0 < threshold < 1 else None
+        lines.append(f"{ident}: {op} {threshold}, min_n {min_n}, 95% half-width at the threshold "
+                     f"{'not a proportion' if width is None else round(width, 4)}")
+    return "\n".join([*lines, *runner.rule_problems(proto)]) + "\n"
+
+
 def report(root: Path, name: str) -> str:
     """The text to quote when result `name` is reported; every number in it comes from the result file."""
     protocol, results, claims = _paths(root)

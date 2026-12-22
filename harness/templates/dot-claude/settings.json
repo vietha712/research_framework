@@ -3,7 +3,8 @@
     "deny": [
       "Edit(/results/**)",
       "Edit(/paper/generated/**)",
-      "Edit(/protocol/FROZEN.sha256)"
+      "Edit(/protocol/FROZEN.sha256)",
+      "Edit(/design/reviews/**)"
     ],
     "ask": [
       "Edit(/VISION.md)",

@@ -4,12 +4,13 @@ import os
 import subprocess
 import sys
 import types
+import urllib.error
 import uuid
 from pathlib import Path
 
 import pytest
 
-from harness import flow, hooks, mlsec, observe, project, runner, style, trace, vision
+from harness import flow, hooks, mlsec, observe, project, refs, runner, style, trace, vision
 
 ROOT = Path(__file__).resolve().parents[1]
 TOY = '''DATA_KIND = "synthetic"
@@ -29,6 +30,7 @@ CONTROLS = [{"name": "chance", "kind": "binomial", "hits": 10, "n": 100, "expect
             {"name": "placebo", "kind": "zero_mean", "mean": 0.0, "se": 0.1, "n": 30}]
 EVIDENCE = {"H1": {"value": 0.25, "n": 40}}
 DESIGN = "".join(f"## {s}\nH1 text.\n\n" for s in trace.DESIGN_SECTIONS)
+ACCEPTED = f"Reviewed: {runner._sha(DESIGN.encode())}\nVerdict: accept\n"
 RULE = {"op": ">=", "threshold": "min", "min_n": 30}
 PROTOCOL = {"seed": 1, "toy": {"step": 0.5}, "hypotheses": {"H1": {"min": 0.2, "rule": RULE}}, "gates": {},
             "controls": {"z_max": 4, "oracle_min": 1.0}}
@@ -46,6 +48,7 @@ def toy(tmp_path, monkeypatch):
     _write(tmp_path, {"pyproject.toml": '[tool.harness]\ncode = ["experiments"]\nspec = []\n',
                       "requirements.txt": "pytest==9.2.0\n-e ../somewhere\n",
                       "experiments/__init__.py": "", "experiments/toy.py": TOY, "design/toy.md": DESIGN,
+                      "design/reviews/toy.md": ACCEPTED,
                       "data/capture.bin": "frames",
                       "protocol/protocol.json": json.dumps(PROTOCOL),
                       "paper/claims.json": json.dumps([{"id": "T", "text": "", "result": "toy", "verdict": ["H1"],
@@ -325,7 +328,8 @@ def test_install_writes_managed_files_and_keeps_project_text(tmp_path):
     settings = json.loads((tmp_path / ".claude/settings.json").read_text())
     assert settings["model"] == "x"
     assert settings["permissions"]["deny"] == [
-        "Edit(/data/**)", "Edit(/results/**)", "Edit(/paper/generated/**)", "Edit(/protocol/FROZEN.sha256)"]
+        "Edit(/data/**)", "Edit(/results/**)", "Edit(/paper/generated/**)", "Edit(/protocol/FROZEN.sha256)",
+        "Edit(/design/reviews/**)"]
     assert settings["permissions"]["ask"] == [
         "Edit(/VISION.md)", "Edit(/protocol/**)", "Edit(/tests/**)", "Edit(/pyproject.toml)", "Edit(/provenance/**)",
         "Edit(/paper/claims.json)", "Edit(/paper/typed.json)"]
@@ -1400,3 +1404,160 @@ def test_bash_guard_reads_the_command_not_a_substring(toy, command, denied):
     event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": uuid.uuid4().hex,
              "tool_input": {"command": command}}
     assert (_decision(hooks.respond(event, toy)) == "deny") is denied
+
+
+BIB = """@inproceedings{arp2022,
+  title = {Dos and Don'ts of Machine Learning in Computer Security},
+  author = {Arp, Daniel and others},
+  doi = {10.5555/arp2022},
+  year = 2022,
+}
+
+@article{memory2026,
+  title = "A paper somebody remembered",
+  year = {2026},
+}
+
+@misc{shap2017,
+  title = {A Unified Approach to Interpreting Model Predictions},
+  eprint = {1705.07874},
+}
+"""
+
+
+@pytest.mark.spec("HAR-32")
+def test_references_need_an_identifier_that_resolves_to_the_cited_title(tmp_path):
+    _write(tmp_path, {"paper/refs.bib": BIB,
+                      "research_notes/gap.md": "See https://doi.org/10.5555/gone. and arXiv:1705.07874.\n"})
+    found = refs.entries(BIB)
+    assert sorted(found) == ["arp2022", "memory2026", "shap2017"]
+    assert found["arp2022"]["doi"] == "10.5555/arp2022" and found["memory2026"]["title"].startswith("A paper")
+    assert refs.problems(tmp_path) == ["paper/refs.bib: memory2026 has no doi, eprint or url"]
+    # 4 shared words of 4 + 4 - 4 + 2 = 6 distinct ones
+    assert refs.overlap("Dos and Don'ts of ML", "dos, and of ML security") == pytest.approx(4 / 7)
+    assert refs.overlap("", "") == 0.0
+    handle = "https://doi.org/api/handles/"
+    registry = {handle + "10.5555/arp2022": '{"responseCode": 1}', handle + "10.5555/other": '{"responseCode": 1}',
+                "https://api.crossref.org/works/10.5555/arp2022":
+                json.dumps({"message": {"title": ["A Study"], "subtitle": ["of something else entirely"]}}),
+                "https://export.arxiv.org/api/query?max_results=200&id_list=1705.07874,2599.99999":
+                "<feed><title>query</title><entry><id>http://arxiv.org/abs/1705.07874v2</id>"
+                "<title>A Unified Approach to\n Interpreting Model Predictions</title></entry></feed>"}
+
+    def fetch(url):
+        if url not in registry:
+            raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+        return registry[url]
+
+    def unreachable(url):
+        raise urllib.error.HTTPError(url, 429, "too many requests", {}, None)
+
+    assert refs.doi_title("10.5555/arp2022", fetch) == "A Study of something else entirely"
+    assert refs.doi_title("10.5555/other/text", fetch) == "" and refs.doi_title("10.5555/gone", fetch) is None
+    assert refs.arxiv_titles({"1705.07874", "2599.99999"}, fetch) == {
+        "1705.07874": "A Unified Approach to Interpreting Model Predictions"}
+    assert refs.arxiv_titles(set(), unreachable) == {}
+    _write(tmp_path, {"research_notes/gap.md": "https://doi.org/10.5555/gone. arXiv:1705.07874, arXiv:2599.99999\n"})
+    assert refs.online_problems(tmp_path, fetch) == [
+        'paper/refs.bib: arp2022: 10.5555/arp2022 is registered as "A Study of something else entirely", '
+        "not as the cited title",
+        "research_notes/gap.md: 10.5555/gone does not resolve",
+        "research_notes/gap.md: arXiv:2599.99999 does not resolve"]
+    silent = refs.online_problems(tmp_path, unreachable)
+    assert silent[0] == "arXiv could not be asked (HTTP Error 429: too many requests); 2 identifiers are unchecked"
+    assert all("could not be checked" in line for line in silent[1:]) and len(silent) == 3
+
+
+@pytest.mark.spec("HAR-33")
+def test_rule_problems_and_power_hand_computed():
+    proto = {"hypotheses": {"H1": {"min": 0.2, "rule": {"op": ">=", "threshold": "min", "min_n": 30,
+                                                        "min_effect": 0.1}},
+                            "H2": {"max": 0.5, "rule": {"op": "<", "threshold": "max", "min_n": 100,
+                                                        "min_effect": 0.1}},
+                            "H3": {"count": 3}},
+             "gates": {"G1": {"rule": {"op": ">=", "threshold": 5, "min_n": 1, "min_effect": 0.1}}}}
+    # 1.96^2 * 0.2 * 0.8 / 0.01 = 61.47 -> 62; 1.96^2 * 0.25 / 0.01 = 96.04 -> 97 <= 100
+    assert runner.rule_problems(proto) == [
+        "protocol: H1: min_n 30 cannot resolve an effect of 0.1 at threshold 0.2; at least 62 units are needed",
+        "protocol: H3: the protocol states no rule for it"]
+    # 1.96 * sqrt(0.16 / 30) = 0.1431; 1.96 * sqrt(0.25 / 100) = 0.098
+    assert flow.power(proto).splitlines()[:4] == [
+        "G1: >= 5, min_n 1, 95% half-width at the threshold not a proportion",
+        "H1: >= 0.2, min_n 30, 95% half-width at the threshold 0.1431",
+        "H2: < 0.5, min_n 100, 95% half-width at the threshold 0.098",
+        "H3: the protocol states no rule for it"]
+
+
+@pytest.mark.spec("HAR-34")
+def test_the_hook_records_the_reviewers_verdict_and_a_confirmatory_run_needs_it(toy, monkeypatch):
+    def reviewed(message):
+        return hooks.respond({"hook_event_name": "SubagentStop", "agent_type": "design-reviewer",
+                              "last_assistant_message": message}, toy)
+
+    record = toy / "design/reviews/toy.md"
+    record.unlink()
+    assert runner.review_problems(toy, "toy") == [
+        "toy: no independent review of its design; start the design-reviewer agent on it"]
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy)})
+    with pytest.raises(PermissionError):
+        runner.run("toy", toy / "protocol/protocol.json", toy / "results")
+    for incomplete in ("Looks fine.", "Experiment: absent\nVerdict: accept", "Experiment: toy\nVerdict: maybe"):
+        assert json.loads(reviewed(incomplete))["decision"] == "block" and not record.exists()
+    assert reviewed("design/toy.md:4 restates the rule.\n\nExperiment: toy\nVerdict: revise") == ""
+    assert record.read_text().splitlines()[:2] == [f"Reviewed: {runner._sha(DESIGN.encode())}", "Verdict: revise"]
+    assert runner.review_problems(toy, "toy") == ["toy: the review of its design says revise"]
+    assert reviewed("No finding.\n\nExperiment: toy\nVerdict: accept") == ""
+    assert runner.review_problems(toy, "toy") == []
+    runner.run("toy", toy / "protocol/protocol.json", toy / "results")
+    _write(toy, {"design/toy.md": DESIGN.replace("## Design\nH1 text.", "## Design\nAnother design.")})
+    assert runner.review_problems(toy, "toy") == ["toy: its design changed after the review; have it reviewed again"]
+    edit = hooks.respond({"hook_event_name": "PreToolUse", "tool_name": "Write", "session_id": "s",
+                          "tool_input": {"file_path": str(record)}}, toy)
+    assert _decision(edit) == "deny"
+    agent = (project.TEMPLATES / "dot-claude/agents/design-reviewer.md").read_text()
+    assert "name: design-reviewer\n" in agent and "tools: Read, Grep, Glob\n" in agent
+
+
+@pytest.mark.spec("HAR-35", "HAR-14")
+def test_protocol_keys_named_in_the_plan_must_exist(toy):
+    project.install(toy)
+    _write(toy, {"VISION.md": "# Vision\nH1 holds below `H1.min`; the grid is `toy.step` and `toy.width`.\n"
+                              "`faithbench.metrics` and `H9.max` name nothing the protocol scopes.\n",
+                 "design/toy.md": DESIGN + "Threshold `hypotheses.H1.max`, seed `seed`, control `controls.z_max`.\n"})
+    assert trace.protocol_links(toy, PROTOCOL) == [
+        "VISION.md:2: `toy.width` is not in the protocol",
+        "design/toy.md:25: `hypotheses.H1.max` is not in the protocol"]
+    assert project.check(toy) == trace.protocol_links(toy, PROTOCOL)
+
+
+@pytest.mark.spec("HAR-36", "HAR-8")
+def test_freeze_writes_the_plan_once_and_verify_holds_every_file_to_it(toy, monkeypatch, capsys):
+    project.install(toy)
+    protocol, results, claims = toy / "protocol/protocol.json", toy / "results", toy / "paper/claims.json"
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy)})
+    record = toy / "design/reviews/toy.md"
+    kept = record.read_text()
+    record.unlink()
+    protocol.write_text(json.dumps({**PROTOCOL, "hypotheses": {"H1": {"min": 0.2}}}))
+    assert runner.freeze_problems(toy) == [
+        "protocol: H1: the protocol states no rule for it",
+        "toy: no independent review of its design; start the design-reviewer agent on it"]
+    with pytest.raises(PermissionError):
+        runner.freeze(toy)
+    protocol.write_text(json.dumps(PROTOCOL))
+    _write(toy, {"design/reviews/toy.md": kept})
+    assert runner.main(["freeze"]) == 0 and "wrote protocol/FROZEN.sha256" in capsys.readouterr().out
+    lines = (toy / "protocol/FROZEN.sha256").read_text().splitlines()
+    assert lines == [f"{runner._sha(protocol.read_bytes())}  protocol/protocol.json",
+                     f"{runner._sha((toy / 'VISION.md').read_bytes())}  VISION.md",
+                     f"{runner._sha(DESIGN.encode())}  design/toy.md"]
+    assert runner.frozen_files(toy) == {path: sha for sha, path in (line.split("  ") for line in lines)}
+    assert runner.freeze_problems(toy) == ["protocol: already frozen"]
+    runner.run("toy", protocol, results)
+    assert _failed(runner.verify(protocol, results, claims)) == []
+    _write(toy, {"VISION.md": "# Vision, as it turned out\n"})
+    assert _failed(runner.verify(protocol, results, claims, rerun=False)) == ["frozen: VISION.md unchanged"]
+    assert runner.main(["power"]) == 0
+    assert capsys.readouterr().out == flow.power(PROTOCOL)
+    monkeypatch.setattr(refs, "online_problems", lambda root: ["paper/refs.bib: x: 10.1/y does not resolve"])
+    assert runner.main(["refs"]) == 1 and "does not resolve" in capsys.readouterr().out

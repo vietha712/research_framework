@@ -18,5 +18,7 @@ Output: `research_notes/<topic>.md`. No code.
 5. Propose the link from `VISION.md` to the note (`research-vision`).
 
 * No reference from memory: one that does not resolve does not go in the note.
+  `python -m harness refs` asks Crossref and arXiv for every DOI and arXiv id in the notes
+  and in `paper/refs.bib`, and compares the registered title with the cited one.
 * "Nobody has done X" is a statement about a search: say what was searched and when.
 * Work that pre-empts the idea is reported first. "Already done" ends the stage.

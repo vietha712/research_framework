@@ -119,6 +119,21 @@ def comment_problems(text: str) -> list:
     return out
 
 
+def protocol_links(root: Path, proto: dict) -> list:
+    """`file:line` of every back-quoted protocol key in the vision file or a design record that the protocol lacks."""
+    scopes = {**proto, **proto.get("hypotheses", {}), **proto.get("gates", {})}
+    out = []
+    for path in [root / "VISION.md", *sorted((root / "design").glob("*.md"))]:
+        for number, line in enumerate(path.read_text().splitlines() if path.exists() else [], 1):
+            for key in re.findall(r"`([A-Za-z]\w*(?:\.\w+)+)`", line):
+                node = scopes.get(key.split(".")[0], key if key.split(".")[0] in scopes else None)
+                for part in key.split(".")[1:]:
+                    node = node.get(part, key) if isinstance(node, dict) else key
+                if node == key and key.split(".")[0] in scopes:
+                    out.append(f"{path.relative_to(root)}:{number}: `{key}` is not in the protocol")
+    return out
+
+
 def comment_share(text: str) -> float:
     """Lines carrying a comment or docstring, as a share of the non-blank lines."""
     code = [line for line in text.splitlines() if line.strip()]

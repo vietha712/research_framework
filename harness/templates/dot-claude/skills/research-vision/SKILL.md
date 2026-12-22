@@ -32,3 +32,7 @@ any was seen, then wait. Before the affected results exist it is an amendment to
 exploratory question: the original stays readable and is reported beside the change.
 
 Rows are never deleted, ids never reused. No status, plan or summary files.
+
+`python -m harness freeze` fixes the protocol, this file, the splits and every design
+record by hash once every hypothesis has a rule and every confirmatory design an accepted
+review. After that, `verify` fails on any change to them.
