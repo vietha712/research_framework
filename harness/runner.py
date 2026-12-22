@@ -30,7 +30,15 @@ TYPED = "typed.json"
 NUMBER = re.compile(r"\\num\{\s*(-?\d+(?:\.\d+)?)\s*\}"
                     r"|(?<![\w.\\{/-])(\d+\.\d+)(?![\w}.]|\\[a-z])|(\d+(?:\.\d+)?)\s*\\%")
 LEDGER_KEYS = ("experiment", "data_kind", "run_kind", "payload_sha256", "protocol_sha256", "code_sha256",
-               "design_sha256")
+               "design_sha256", "module_sha256")
+HISTORY = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"
+    r"|\b(results|design|experiments|protocol)/\w"
+    r"|\b(change ?log|amend(ed|ment)|draft-\d|re-?ran|re-?run|previously|originally|initially|at first"
+    r"|in an earlier (version|draft)|was (renamed|replaced|moved|dropped)|we (then |later )?decided"
+    r"|after (the|a) review"
+    r"|harness|ledger|manifest hash|pilot run|commit)\b", re.I)
+EXEMPT_SECTIONS = re.compile(r"artifact|reproducib|deviation|availability", re.I)
 
 
 def _sha(data: bytes) -> str:
@@ -109,7 +117,16 @@ def _git(*args) -> str:
 
 def _design_sha(root: Path, name: str) -> str:
     record = root / "design" / f"{name}.md"
-    return _sha(record.read_bytes()) if record.exists() else ""
+    if not record.exists():
+        return ""
+    plan, changes, later = record.read_text().partition("\n## Changes")
+    _, heading, after = later.partition("\n## ")
+    return _sha((plan + ("\n" if changes else "") + ("## " + after if heading else "")).encode())
+
+
+def _module_sha(root: Path, name: str) -> str:
+    module = root / "experiments" / f"{name}.py"
+    return _sha(module.read_bytes()) if module.exists() else ""
 
 
 def _ledger(results: Path) -> list:
@@ -131,15 +148,20 @@ def ledger_problems(results: Path) -> list:
 
 def plan_problems(root: Path, results: Path, name: str) -> list:
     """What the design record of `name` owes when it differs from the one its last run was made under."""
-    history = runs(results, name)
-    earlier = history[-1]["design_sha256"] if history else ""
+    last = runs(results, name)[-1:]
     record = root / "design" / f"{name}.md"
-    if not earlier or earlier == _design_sha(root, name):
+    return [problem for what, key, current in (("design", "design_sha256", _design_sha(root, name)),
+                                               ("module", "module_sha256", _module_sha(root, name)))
+            for problem in _owed(record, name, what, last[0].get(key, "") if last else "", current)]
+
+
+def _owed(record: Path, name: str, what: str, earlier: str, current: str) -> list:
+    if not earlier or earlier == current:
         return []
     section = (record.read_text() if record.exists() else "").partition("\n## Changes")[2].partition("\n## ")[0]
     entry = rf"^- \d{{4}}-\d{{2}}-\d{{2}} (amendment|deviation) {earlier[:12]}: \S"
     return [] if re.search(entry, section, re.M) else [
-        f"{name}: design changed since its last run; add to `## Changes` in design/{name}.md a line "
+        f"{name}: {what} changed since its last run; add to `## Changes` in design/{name}.md a line "
         f"`- YYYY-MM-DD amendment|deviation {earlier[:12]}: rationale`"]
 
 
@@ -176,12 +198,13 @@ def run(name: str, protocol: Path, results: Path) -> Path:
     if module.DATA_KIND not in DATA_KINDS:
         raise ValueError(f"{name}: DATA_KIND must be one of {DATA_KINDS}")
     if plan_problems(root, results, name):
-        raise PermissionError(plan_problems(root, results, name)[0])
+        raise PermissionError("; ".join(plan_problems(root, results, name)))
     splits = root / config(root)["splits"] if config(root).get("splits") else None
     inputs = {str(path): _sha((root / path).read_bytes()) for path in getattr(module, "INPUTS", ())}
     payload, opened = _execute(name, module, json.loads(protocol.read_text()), root, results)
     manifest = {"experiment": name, "data_kind": module.DATA_KIND, "run_kind": module.RUN_KIND,
                 "inputs": inputs, "inputs_read": opened, "design_sha256": _design_sha(root, name),
+                "module_sha256": _module_sha(root, name),
                 "protocol_sha256": _sha(protocol.read_bytes()), "code_sha256": code_sha(),
                 "environment_sha256": environment_sha(), "payload_sha256": _payload_sha(payload),
                 "git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain"))}
@@ -362,6 +385,22 @@ def typed_number_problems(paper: Path, proto: dict) -> list:
     return out
 
 
+def prose_problems(paper: Path) -> list:
+    """`file:line` of paper text that tells the history of the project instead of stating a result."""
+    out = []
+    for path in sorted(paper.glob("*.tex")):
+        exempt = False
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            heading = re.search(r"\\(?:sub)*section\*?\{([^}]*)\}", line)
+            exempt = bool(EXEMPT_SECTIONS.search(heading[1])) if heading else exempt
+            text = re.sub(r"\\(?:cite\w*|ref|label|input|includegraphics|url|href)(?:\[[^\]]*\])?\{[^}]*\}", "",
+                          re.sub(r"(?<!\\)%.*", "", line))
+            found = None if exempt else HISTORY.search(text)
+            if found:
+                out.append(f"{path.name}:{number}: reads as project history, not as a result: {found[0]!r}")
+    return out
+
+
 def render_numbers(numbers: dict) -> str:
     """One LaTeX macro per number; a number that is missing gets none, so a paper that uses it does not compile."""
     lines = ["% written by `python -m harness paper`\n"]
@@ -379,6 +418,7 @@ def verify(protocol: Path, results: Path, claims: Path, rerun: bool = True) -> l
     target = claims.parent / NUMBERS
     stored = target.read_text() if target.exists() else render_numbers({})
     typed = [(problem, False, "") for problem in typed_number_problems(claims.parent, json.loads(protocol.read_text()))]
+    typed += [(problem, False, "") for problem in prose_problems(claims.parent)]
     return checks + [("paper numbers match backed claims", stored == render_numbers(numbers), ""), *typed]
 
 

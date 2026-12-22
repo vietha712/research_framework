@@ -5,6 +5,10 @@ description: Write or edit paper text in this repo so that every result it state
 
 # Write the paper from verified results
 
+This skill governs what may be stated. How it is written is the job of the prose skills
+the project names under `paper_skills` in `[tool.harness]`; the edit hook refuses a paper
+file until each of them was invoked in the session.
+
 1. Add the claim to `paper/claims.json`:
 
    ```json
@@ -23,6 +27,9 @@ description: Write or edit paper text in this repo so that every result it state
 * A verdict that came out otherwise changes the sentence and `expects`, never the
   threshold, the verdict path or the data kind.
 * No backed claim: write "to be measured".
+* The paper states results, not how the project got there: no dates, commits, repository
+  paths, "originally", "amended", "rerun", "pilot run" or mention of the harness outside
+  an artifact, reproducibility or deviations section. `verify` lists each such line.
 * Every rate with its chance level and `n`. Every `refs.bib` entry resolves to a DOI or
   arXiv id that was checked.
 * Figures and tables are generated from `results/` by code.

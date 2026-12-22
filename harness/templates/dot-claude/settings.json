@@ -68,6 +68,29 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Skill,Edit,Write,MultiEdit,NotebookEdit,Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && PY=.venv/bin/python && { [ -x \"$PY\" ] || PY=python; } && \"$PY\" -m harness hook",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && PY=.venv/bin/python && { [ -x \"$PY\" ] || PY=python; } && \"$PY\" -m harness hook",
+            "timeout": 60
+          }
+        ]
+      }
     ]
   }
 }

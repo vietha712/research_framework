@@ -25,7 +25,8 @@ starts only when the one before it has produced its output.
 The stage of each experiment is derived from the files, not remembered:
 `python -m harness status` prints it, with the next command and what blocks it. A session
 starts from that text, and each request is matched to its skill, by hooks. Load the skill
-that is named before any other tool call. Going back a stage is normal; skipping one is
+that is named before any other tool call: an edit to a file a skill governs, `harness run`
+and `harness paper` are refused until that skill was invoked in the session. Going back a stage is normal; skipping one is
 refused: the module of an experiment cannot be written before its design record is complete.
 
 ```bash
@@ -60,8 +61,10 @@ refused: the module of an experiment cannot be written before its design record 
 * Evidence is cited by location: a result as `results/<name>.json#/...`, code as
   `path:line`. A hook checks the last message of a turn and the changed files before the
   work is handed over.
-* A plan that changes after its experiment ran records the date, the earlier plan's hash
-  and the rationale under `## Changes` in the design record; the next run is refused without it.
+* A change to a design record or to an experiment module after the experiment ran is a
+  decision: its date, the earlier hash and the rationale go under `## Changes` in the
+  design record; the next run is refused without it.
+* The paper states results, never the history of the project.
 * Do not add planning or status documents. Direction goes in `VISION.md`, experiment
   designs in `design/`, behaviour in `spec/`, numbers in `results/`, claims in
   `paper/claims.json`.

@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from harness import flow, observe, project, runner
+from harness import flow, observe, project, runner, trace
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 GUARDED = r"(results/|paper/generated/|protocol/FROZEN\.sha256)"
@@ -47,6 +47,8 @@ def route(prompt: str) -> list:
 QUANTITY = re.compile(r"(?<![\w./-])(\d+\.\d+|\d+(?=\s?%))(?![\w.]*\d)(\s?%)?")
 PATHS = re.compile(r"\S+\.[a-z]{2,5}(:\d+)?\b|#\S+")
 REVIEWED = ("spec", "tests", "design")
+COMMAND_SKILLS = ((r"^\S*python\S*\s+-m harness run\b", "run-experiment"),
+                  (r"^\S*python\S*\s+-m harness paper\b", "write-paper"))
 COOLDOWN_SECONDS = 60
 MAX_ROUTED = 3
 
@@ -74,42 +76,92 @@ def handover(message: str, root: Path) -> list:
     return out + (project.check(root) if touched else [])
 
 
-def _answer(**fields) -> str:
-    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", **fields}}) + "\n"
+def _answer(event: dict, **fields) -> str:
+    return json.dumps({"hookSpecificOutput": {"hookEventName": event["hook_event_name"], **fields}}) + "\n"
 
 
-def _deny(reason: str) -> str:
-    return _answer(permissionDecision="deny", permissionDecisionReason=reason)
+def _deny(event: dict, reason: str) -> str:
+    return _answer(event, permissionDecision="deny", permissionDecisionReason=reason)
+
+
+def _marker(event: dict, kind: str) -> Path:
+    return Path(tempfile.gettempdir()) / f"harness-{event.get('session_id')}-{kind}"
+
+
+def _unloaded(event: dict, skills) -> list:
+    return [s for s in skills if not _marker(event, f"skill-{s}").exists()]
+
+
+def _target(event: dict, root: Path) -> str:
+    given = event["tool_input"]
+    return observe.relative(root, given.get("file_path") or given.get("notebook_path") or "")
+
+
+def governing(path: str, root: Path) -> list:
+    """The skills that must have been invoked in a session before the file at `path` is edited."""
+    cfg = runner.config(root)
+    prefixes = (*SKILLS, *((f"{package}/", "write-code") for package in cfg["spec"]))
+    skill = next((s for prefix, s in prefixes if path.startswith(prefix)), None)
+    return [] if skill is None else [skill, *(cfg.get("paper_skills", []) if path.startswith("paper/") else [])]
 
 
 def _edit(event: dict, root: Path) -> str:
-    target = event["tool_input"].get("file_path") or event["tool_input"].get("notebook_path") or ""
-    path = observe.relative(root, target)
+    path = _target(event, root)
     if re.match(GUARDED, path):
-        return _deny(f"{path} is written only by the harness (`python -m harness run` or `paper`), never by hand.")
+        return _deny(event, f"{path} is written only by the harness (`python -m harness run` or `paper`).")
     module = re.fullmatch(r"experiments/([^_/][^/]*)\.py", path)
     missing = flow.design_gate(root, module[1]) if module else []
     if missing:
-        return _deny(f"Stage 3 has no proof yet: design/{module[1]}.md is incomplete ({'; '.join(missing)}). "
-                     "Load the `design` skill and complete the record before writing the module.")
-    packages = tuple((f"{p}/", "write-code") for p in runner.config(root)["spec"])
-    skill = next((s for prefix, s in (*SKILLS, *packages) if path.startswith(prefix)), None)
-    marker = Path(tempfile.gettempdir()) / f"harness-{event.get('session_id')}-{skill}"
-    if skill is None or (event.get("session_id") and marker.exists()):
-        return ""
-    marker.touch()
-    return _answer(additionalContext=f"{path} is governed by the `{skill}` skill. If it is not loaded in this "
-                                     "session, load it with the Skill tool before the next edit and follow it.")
+        return _deny(event, f"Stage 3 has no proof yet: design/{module[1]}.md is incomplete ({'; '.join(missing)}). "
+                            "Load the `design` skill and complete the record before writing the module.")
+    unloaded = _unloaded(event, governing(path, root))
+    if unloaded:
+        return _deny(event, f"{path} is governed by {', '.join(f'`{s}`' for s in unloaded)}. Invoke "
+                            f"{'it' if len(unloaded) == 1 else 'each'} with the Skill tool, then repeat the edit.")
+    ran = runner.runs(root / "results", module[1]) if module else []
+    if ran and ran[-1].get("module_sha256"):
+        return _answer(event, additionalContext=(
+            f"{module[1]} has {len(ran)} run(s) in the ledger. A change to this module is a decision about how its "
+            f"hypothesis is tested: before the next run, design/{module[1]}.md needs under `## Changes` the line "
+            f"`- YYYY-MM-DD amendment|deviation {ran[-1]['module_sha256'][:12]}: rationale`."))
+    return ""
 
 
-def _bash(event: dict) -> str:
-    segments = re.split(r"&&|\|\||[;|\n]", event["tool_input"].get("command", ""))
+def _bash(event: dict, root: Path) -> str:
+    command = event["tool_input"].get("command", "")
+    segments = re.split(r"&&|\|\||[;|\n]", command)
     hit = next((s.strip() for s in segments if "-m harness" not in s and WRITES.search(s)), None)
-    if hit is None:
-        return ""
-    return _deny(f"`{hit[:120]}` changes a file that only the harness writes (results/, paper/generated/, "
-                 "protocol/FROZEN.sha256). Rerun the experiment with `python -m harness run <name>` or report "
-                 "the failure; read results with `python -m harness report <name>`.")
+    if hit is not None:
+        return _deny(event, f"`{hit[:120]}` changes a file that only the harness writes (results/, "
+                            "paper/generated/, protocol/FROZEN.sha256). Rerun the experiment with `python -m harness "
+                            "run <name>` or report the failure; read results with `python -m harness report <name>`.")
+    needed = [skill for pattern, skill in COMMAND_SKILLS if any(re.search(pattern, s.strip()) for s in segments)]
+    if _unloaded(event, needed):
+        return _deny(event, f"Invoke the `{_unloaded(event, needed)[0]}` skill with the Skill tool before this "
+                            "command.")
+    problems = project.check(root) if re.search(r"\bgit\s+commit\b", command) else []
+    if problems:
+        return _deny(event, "`python -m harness check` fails; fix before committing:\n- " + "\n- ".join(problems[:12]))
+    return ""
+
+
+def _after(event: dict, root: Path) -> str:
+    tool, found = event.get("tool_name"), []
+    if tool == "Skill":
+        _marker(event, f"skill-{event['tool_input'].get('skill', '').split(':')[-1]}").touch()
+    if tool in EDIT_TOOLS:
+        path = _target(event, root)
+        inside = any(path.startswith(f"{d}/") for d in runner.config(root)["code"])
+        if inside and path.endswith(".py") and (root / path).exists():
+            found = [f"{path}:{p}" for p in trace.comment_problems((root / path).read_text())]
+        if re.fullmatch(r"paper/[^/]+\.tex", path):
+            protocol = json.loads((root / "protocol/protocol.json").read_text())
+            every = runner.prose_problems(root / "paper") + runner.typed_number_problems(root / "paper", protocol)
+            found = [p for p in every if p.startswith(Path(path).name)]
+    ran = re.search(r"-m harness run (\w+)", event["tool_input"].get("command", "")) if tool == "Bash" else None
+    if ran and (root / "results" / f"{ran[1]}.json").exists():
+        return _answer(event, additionalContext="Quote this, with its locations:\n" + flow.report(root, ran[1]))
+    return _answer(event, additionalContext="Fix before going on:\n- " + "\n- ".join(found[:20])) if found else ""
 
 
 def respond(event: dict, root: Path) -> str:
@@ -117,10 +169,10 @@ def respond(event: dict, root: Path) -> str:
     kind, tool = event.get("hook_event_name"), event.get("tool_name")
     if kind == "SessionStart":
         return flow.status(root)
-    recent = Path(tempfile.gettempdir()) / f"harness-{event.get('session_id')}-stop"
+    recent = _marker(event, "stop")
     cooling = (bool(event.get("session_id")) and recent.exists()
                and time.time() - recent.stat().st_mtime < COOLDOWN_SECONDS)
-    if kind == "Stop" and not event.get("stop_hook_active") and not cooling:
+    if kind in ("Stop", "SubagentStop") and not event.get("stop_hook_active") and not cooling:
         lacking = handover(event.get("last_assistant_message", ""), root)
         if lacking:
             recent.touch()
@@ -131,12 +183,13 @@ def respond(event: dict, root: Path) -> str:
         skills = route(event.get("prompt", ""))
         if len(skills) > MAX_ROUTED:
             return (f"Skill router (harness): this request touches {len(skills)} stages. Run `python -m harness "
-                    "status`, name the stage the request is at, and load that stage's skill first.\n")
-        return (f"Skill router (harness): this request matches {', '.join(f'`{s}`' for s in skills)}. Load each "
-                "with the Skill tool before any other tool call and follow it. `python -m harness status` says "
-                "which stage each experiment has proof for.\n") if skills else ""
+                    "status`, name the stage the request is at, and invoke that stage's skill first.\n")
+        return (f"Skill router (harness): this request matches {', '.join(f'`{s}`' for s in skills)}. Invoke each "
+                "with the Skill tool before any other tool call. Edits to the files a skill governs, and the "
+                "`harness run` and `harness paper` commands, are refused until its skill was invoked in this "
+                "session.\n") if skills else ""
     if kind == "PreToolUse" and tool in EDIT_TOOLS:
         return _edit(event, root)
     if kind == "PreToolUse" and tool == "Bash":
-        return _bash(event)
-    return ""
+        return _bash(event, root)
+    return _after(event, root) if kind == "PostToolUse" else ""

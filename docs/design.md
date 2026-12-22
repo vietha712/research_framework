@@ -147,3 +147,17 @@ passed the gate. Each of the first six is now a test that must fail the harness.
 | Hooks: session starts from `status`, prompts are routed to skills, edits that skip a stage or touch guarded files are denied (HAR-25) | Claude Code hooks; METR 2025 | skills loaded by judgement; rules that were prose |
 
 The skills were cut to what no program checks; what a program checks is said once, in the spec.
+
+## Added later on 2026-12-22: hooks that read a record, not the agent's word
+
+| Mechanism | Taken from | Closes |
+|---|---|---|
+| A skill counts as loaded when the `Skill` tool call was seen by a hook; edits to the files it governs, `harness run` and `harness paper` are denied until then (HAR-25) | diet103/claude-code-infrastructure-showcase (`block`-enforced skills); nizos/tdd-guard (the reporter, not the agent, says what happened); obra/superpowers `using-superpowers` | a skill named by the router and skipped |
+| Only pins and directives are comments (HAR-10) | no linter found that allow-lists comments; ruff `ERA001`, `D200` cover parts | a second description of the code that drifts |
+| Hand-over check on the last message and the changed files, with a cooldown (HAR-25) | obra/superpowers `verification-before-completion`; anthropics/claude-code issue 54360 | numbers and completion claims without a location |
+| `## Changes` line with the earlier hash for a changed design record or experiment module (HAR-29) | npryce/adr-tools `-s` (supersedes links); Willroth & Atherton 2024 | a test of a hypothesis changed without a recorded decision |
+| History-style wording is refused in the paper outside the artifact and deviations sections (HAR-30) | Registered Reports section structure | a paper that reads like the repository's log |
+| `git commit` is denied while `check` fails; a report is injected after each run (HAR-25) | Claude Code hooks reference | unchecked work entering history; numbers retyped from memory |
+
+Stop hooks are overridden after eight consecutive blocks and keyword routers misfire on
+small samples, so neither is the gate: `verify` and CI are.

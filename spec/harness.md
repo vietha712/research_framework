@@ -9,7 +9,7 @@ broken link.
 A result file is written only by `run`. It holds the experiment's payload, with floats
 rounded to six decimals, and a manifest: experiment name, data kind, run kind and input
 hashes (HAR-15), the inputs that were opened (HAR-20), the SHA-256 of the design record
-(HAR-23), of the payload, of the protocol file, of the project's code directories (`code` in HAR-12) and of
+and of the experiment's own module (HAR-23), of the payload, of the protocol file, of the project's code directories (`code` in HAR-12) and of
 the environment (Python minor version, the installed version of each requirement pinned
 with `==` in the project's `requirements.txt`, and the source of the harness itself), the
 git commit and whether the tree was dirty. Experiments are the modules of the project's
@@ -117,7 +117,8 @@ above the working directory and fails when there is none. `config` returns that 
 comment limit), `spec` (packages whose public symbols need spec items) and
 `max_comment_share` (0.30 when absent) and, optionally, `vision` (the path of the vision
 file that HAR-16 checks), `splits` (the path of the dataset split file that HAR-17 checks)
-and `mlsec` (boolean enabling the Arp et al. checks of HAR-18 and HAR-19). The harness
+`mlsec` (boolean enabling the Arp et al. checks of HAR-18 and HAR-19) and `paper_skills`
+(names of further skills that must be invoked before the paper is edited, HAR-25). The harness
 holds no project name, metric or hypothesis.
 
 Source: docs/design.md, "Reuse for the next paper" (the harness becomes its own package when a second paper uses it)
@@ -273,9 +274,10 @@ Source: VISION.md, "What counts as evidence" 2 ("as computed by code from the pr
 Code: `harness.runner.derive`, `harness.runner.assess`
 
 ## HAR-23 Run ledger and design binding
-`run` records the SHA-256 of `design/<experiment>.md` in the manifest as `design_sha256`
-and appends one line to `results/ledger.jsonl`: experiment, data kind, run kind, the
-payload, protocol, code and design hashes, and `previous`, the SHA-256 of the line before
+`run` records the SHA-256 of `design/<experiment>.md`, its `## Changes` section left out,
+in the manifest as `design_sha256`, and that of `experiments/<experiment>.py` as
+`module_sha256`, and appends one line to `results/ledger.jsonl`: experiment, data kind, run kind, the
+payload, protocol, code, design and module hashes, and `previous`, the SHA-256 of the line before
 it (empty for the first). `ledger_problems` reports a line whose `previous` does not match.
 `assess` fails a result when
 
@@ -318,18 +320,29 @@ print:
   them as the skills to load before any other tool call, and is empty when none matches
   or when the prompt is a task notification and not a request. When more than three match,
   the answer asks for `status` and the skill of the stage the request is at instead.
+* `PostToolUse` for `Skill`: the skill is recorded as invoked in this session. That
+  record, not the agent's word, is what the next two rules read.
 * `PreToolUse` for a file-editing tool: a `deny` decision when the file is under
-  `results/` or `paper/generated/` or is `protocol/FROZEN.sha256`, and when it is an
-  experiment module whose design record is incomplete (the reason lists what is missing
-  and names `/design`). Otherwise, the first time in a session that a file governed by a
-  skill is edited, `additionalContext` naming the skill to load: `experiments/` is
-  `run-experiment`, the `spec` packages, `spec/` and `tests/` are `write-code`, `paper/` is
-  `write-paper`, `design/` is `design`, `research_notes/` is `survey`, `VISION.md` and
-  `protocol/` are `research-vision`.
+  `results/` or `paper/generated/` or is `protocol/FROZEN.sha256`; when it is an
+  experiment module whose design record is incomplete (the reason lists what is missing);
+  and when a skill that `governing` returns for the file was not invoked in this session.
+  `governing` maps `experiments/` to `run-experiment`, the `spec` packages, `spec/` and
+  `tests/` to `write-code`, `paper/` to `write-paper` followed by the project's
+  `paper_skills` (HAR-12), `design/` to `design`, `research_notes/` to `survey`, and
+  `VISION.md` and `protocol/` to `research-vision`. An allowed edit to the module of an
+  experiment that has run gets `additionalContext` quoting the `## Changes` line its next
+  run will need (HAR-29).
 * `PreToolUse` for `Bash`: a `deny` decision when the command names one of the three
   guarded locations together with a redirection or a command that writes, moves or
-  deletes files, unless it is a `harness` command.
-* `Stop`, unless the event says a stop hook is already active or this session was sent
+  deletes files, unless it is a `harness` command; when a part of it starts a
+  `harness run` and `run-experiment` was not invoked, or a `harness paper` and
+  `write-paper` was not; and when it is `git commit` while `check` reports a problem,
+  which the reason lists.
+* `PostToolUse` for a file-editing tool: `additionalContext` listing, for a Python file in
+  the code directories, its comment problems (HAR-10) and, for a `.tex` file of the paper,
+  its history-style lines (HAR-30) and typed numbers (HAR-28). For `Bash` after
+  `harness run <name>`: the report of that result (HAR-26), to be quoted.
+* `Stop` and `SubagentStop`, unless the event says a stop hook is already active or this session was sent
   back less than 60 seconds ago (the flag alone is not reliable when other hook output
   comes between two stops): a `block` decision whose
   reason lists what the hand-over lacks, or nothing when it lacks nothing. `handover`
@@ -348,7 +361,7 @@ permission rules. The Bash rule is a tripwire, not a wall: HAR-2, HAR-20 and HAR
 what a determined edit still has to get past.
 
 Source: Claude Code hooks reference (code.claude.com/docs/en/hooks, read 2026-12-22): exit 0 with a `hookSpecificOutput.permissionDecision` of `deny` blocks a tool call in every permission mode, plain stdout of `SessionStart` enters the context, no hook can force a skill to load, and a turn that stop hooks continued eight times in a row is ended regardless, so `verify` and CI stay the gate; anthropics/claude-code issue 54360 (`stop_hook_active` false on repeated fires; a 60-second sentinel as the workaround); obra/superpowers `verification-before-completion` (no completion claim without fresh evidence) and `code-reviewer.md` (file:line per finding); diet103/claude-code-infrastructure-showcase (prompt router from a rules file); S. Spence's router trials (keyword routers misfire); METR 2025 (instructions do not stop evaluator edits)
-Code: `harness.hooks.respond`, `harness.hooks.route`, `harness.hooks.handover`, `harness.project.install`
+Code: `harness.hooks.respond`, `harness.hooks.route`, `harness.hooks.handover`, `harness.hooks.governing`, `harness.project.install`
 
 ## HAR-26 Report
 `report` returns, for one result, the text to quote when the result is reported, every
@@ -387,13 +400,30 @@ Source: showyourwork (a number in the paper is a build dependency); Beel et al. 
 Code: `harness.runner.typed_number_problems`, `harness.runner.verify`
 
 ## HAR-29 Change of plan
-A design record that changes after its experiment has run must say so in itself. When the
-last ledger line of an experiment carries a design hash other than the current one, `run`
-refuses unless the record has a section `## Changes` with a line of the form
+A change to how a hypothesis is tested is a decision, and the decision is recorded where
+the plan is. When the last ledger line of an experiment carries a design hash, or a
+module hash, other than the current one, `run` refuses unless the design record has a
+section `## Changes` with, for each of the two that changed, a line of the form
 `- YYYY-MM-DD amendment|deviation <first 12 characters of the earlier hash>: rationale`,
-the rationale not empty. `plan_problems` returns that requirement, quoting the hash to
-cite, or nothing. `amendment` is a change made before the results it affects were seen,
-`deviation` one made after; the record of the earlier plan stays identifiable by its hash.
+the rationale not empty. `plan_problems` returns what is owed, quoting each hash to cite,
+or nothing. `amendment` is a change made before the results it affects were seen,
+`deviation` one made after. The `## Changes` section is not part of the design hash, so
+recording a decision is not itself a change of plan. Library code is not covered here:
+its record is the spec item it is anchored to.
 
-Source: Willroth & Atherton 2024 (deviation table: what was planned, what changed, why, when relative to the data); Nygard 2011 (a decision record names the one it supersedes); SPIRIT 2025 (dated amendments)
+Source: Willroth & Atherton 2024 (deviation table: what was planned, what changed, why, when relative to the data); Nygard 2011 and npryce/adr-tools (a decision record names the one it supersedes); SPIRIT 2025 (dated amendments)
 Code: `harness.runner.plan_problems`, `harness.runner.run`
+
+## HAR-30 The paper states results, not the project's history
+`prose_problems` reads every `*.tex` file directly in the paper directory, comments and
+the arguments of citation, reference, label, input, graphics and link commands removed,
+and reports as `file:line` each line that carries an ISO date, a commit hash, a path into
+`results/`, `design/`, `experiments/` or `protocol/`, or wording that narrates how the
+work came about (change log, amended, draft numbers, rerun, previously, originally,
+initially, an earlier version, was renamed or replaced, we decided, after the review,
+harness, ledger, pilot run, commit). Sections whose title names the artifact,
+reproducibility, availability or deviations are exempt, since that is where such
+statements belong. `verify` fails on each problem.
+
+Source: the author's instruction of 2026-12-22 (no audit-log style in the paper); Registered Reports (deviations are disclosed in their own section, the results section reports results)
+Code: `harness.runner.prose_problems`, `harness.runner.verify`

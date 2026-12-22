@@ -98,7 +98,9 @@ def test_run_writes_payload_and_manifest(small_run):
     assert doc["manifest"]["inputs"] == {"data/capture.bin": runner._sha(b"frames")}
     assert doc["manifest"]["inputs_read"] == []
     assert doc["manifest"]["design_sha256"] == runner._sha(DESIGN.encode())
+    assert doc["manifest"]["module_sha256"] == runner._sha(TOY.encode())
     assert set(doc["manifest"]) == {"experiment", "data_kind", "run_kind", "inputs", "inputs_read", "design_sha256",
+                                    "module_sha256",
                                     "protocol_sha256", "code_sha256", "environment_sha256", "payload_sha256",
                                     "git_commit", "git_dirty"}
     assert sorted(runner.registry()) == ["toy"]
@@ -790,30 +792,92 @@ def _decision(text):
 
 
 @pytest.mark.spec("HAR-25")
-def test_hooks_start_from_status_and_refuse_edits_that_skip_a_stage(toy):
-    def edit(path, tool="Edit", session="s1"):
-        return hooks.respond({"hook_event_name": "PreToolUse", "tool_name": tool, "session_id": session,
-                              "tool_input": {"file_path": str(toy / path)}}, toy)
+def test_hooks_refuse_edits_until_the_stage_and_the_skill_have_proof(toy):
+    session = uuid.uuid4().hex
+
+    def event(kind, tool, **tool_input):
+        return {"hook_event_name": kind, "tool_name": tool, "session_id": session, "tool_input": tool_input}
+
+    def edit(path, tool="Edit"):
+        return hooks.respond(event("PreToolUse", tool, file_path=str(toy / path)), toy)
+
+    def invoke(skill):
+        assert hooks.respond(event("PostToolUse", "Skill", skill=skill), toy) == ""
 
     assert hooks.respond({"hook_event_name": "SessionStart", "source": "compact"}, toy) == flow.status(toy)
-    assert hooks.respond({"hook_event_name": "PostToolUse"}, toy) == ""
+    assert hooks.respond({"hook_event_name": "Notification"}, toy) == ""
     for path in ("results/toy.json", "results/ledger.jsonl", "paper/generated/numbers.tex", "protocol/FROZEN.sha256"):
         assert _decision(edit(path, "Write")) == "deny"
     refusal = json.loads(edit("experiments/new.py", "Write"))["hookSpecificOutput"]
     assert refusal["permissionDecision"] == "deny"
     assert "design/new.md is incomplete" in refusal["permissionDecisionReason"]
+    (toy / "pyproject.toml").write_text('[tool.harness]\ncode = ["experiments", "lib"]\nspec = ["lib"]\n'
+                                        'paper_skills = ["prose"]\n')
+    governed = {"experiments/toy.py": ["run-experiment"], "lib/mod.py": ["write-code"], "spec/a.md": ["write-code"],
+                "tests/test_a.py": ["write-code"], "paper/main.tex": ["write-paper", "prose"],
+                "design/new.md": ["design"], "research_notes/gap.md": ["survey"], "VISION.md": ["research-vision"],
+                "protocol/protocol.json": ["research-vision"], "README.md": [], "docs/x.md": []}
+    for path, skills in governed.items():
+        assert hooks.governing(path, toy) == skills
+        answer = edit(path)
+        assert (_decision(answer) == "deny") is bool(skills)
+        assert all(f"`{skill}`" in answer for skill in skills)
+    invoke("write-paper")
+    assert "`prose`" in edit("paper/main.tex") and "`write-paper`" not in edit("paper/main.tex")
+    invoke("plugin:prose")
+    assert edit("paper/main.tex") == ""
+    invoke("design")
     (toy / "design/new.md").write_text(DESIGN)
+    assert _decision(edit("experiments/new.py", "Write")) == "deny"
+    invoke("run-experiment")
+    assert edit("experiments/new.py", "Write") == "" and edit("experiments/toy.py") == ""
+    runner.run("toy", toy / "protocol/protocol.json", toy / "results")
+    note = json.loads(edit("experiments/toy.py"))["hookSpecificOutput"]
+    assert "permissionDecision" not in note
+    assert f"amendment|deviation {runner._module_sha(toy, 'toy')[:12]}: rationale" in note["additionalContext"]
+
+
+@pytest.mark.spec("HAR-25")
+def test_commands_wait_for_their_skill_and_a_commit_for_a_clean_check(toy):
     session = uuid.uuid4().hex
-    first = json.loads(edit("experiments/new.py", "Write", session))["hookSpecificOutput"]
-    assert "permissionDecision" not in first and "`run-experiment` skill" in first["additionalContext"]
-    assert edit("experiments/toy.py", "Edit", session) == ""
-    assert "`write-paper` skill" in edit("paper/main.tex", "Edit", session)
-    assert "`research-vision` skill" in edit("protocol/protocol.json", "Edit", session)
-    assert "`design` skill" in edit("design/new.md", "Edit", session)
-    assert edit("README.md", "Edit", session) == ""
-    (toy / "pyproject.toml").write_text('[tool.harness]\ncode = ["experiments", "lib"]\nspec = ["lib"]\n')
-    assert "`write-code` skill" in edit("lib/mod.py", "Edit", session)
-    assert edit("experiments/_shared.py", "Write", session) == ""
+
+    def bash(command):
+        return hooks.respond({"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": session,
+                              "tool_input": {"command": command}}, toy)
+
+    assert "`run-experiment`" in bash("cd x && .venv/bin/python -m harness run toy")
+    assert "`write-paper`" in bash("python -m harness paper")
+    assert bash("python -m harness verify") == "" and bash("python -m harness status") == ""
+    assert bash("grep -rn 'python -m harness run' docs") == ""
+    for skill in ("run-experiment", "write-paper"):
+        hooks.respond({"hook_event_name": "PostToolUse", "tool_name": "Skill", "session_id": session,
+                       "tool_input": {"skill": skill}}, toy)
+    assert bash(".venv/bin/python -m harness run toy") == "" and bash("python -m harness paper") == ""
+    refused = json.loads(bash("git add -A && git commit -m x"))["hookSpecificOutput"]
+    assert refused["permissionDecision"] == "deny" and "CLAUDE.md: differs" in refused["permissionDecisionReason"]
+    project.install(toy)
+    assert bash("git add -A && git commit -m x") == "" and bash("git status") == ""
+
+
+@pytest.mark.spec("HAR-25")
+def test_after_an_edit_or_a_run_the_hook_says_what_it_found(fake_run, toy):
+    def after(tool, **tool_input):
+        answer = hooks.respond({"hook_event_name": "PostToolUse", "tool_name": tool, "tool_input": tool_input}, toy)
+        return json.loads(answer)["hookSpecificOutput"]["additionalContext"] if answer else ""
+
+    assert after("Edit", file_path=str(toy / "experiments/toy.py")) == ""
+    (toy / "experiments/toy.py").write_text(TOY + "LIMIT = 3  # three, because of the grid\n")
+    line = len(TOY.splitlines()) + 1
+    assert after("Edit", file_path=str(toy / "experiments/toy.py")) == (
+        f"Fix before going on:\n- experiments/toy.py:{line}: comment explains the code: # three, because of the grid")
+    assert after("Write", file_path=str(toy / "README.md")) == ""
+    (toy / "paper/main.tex").write_text("We originally used 0.83 as the margin.\n")
+    assert after("Write", file_path=str(toy / "paper/main.tex")) == (
+        "Fix before going on:\n- main.tex:1: reads as project history, not as a result: 'originally'\n"
+        "- main.tex: typed number 0.83 is neither a protocol value nor declared in typed.json")
+    assert after("Bash", command=".venv/bin/python -m harness run toy") == (
+        "Quote this, with its locations:\n" + flow.report(toy, "toy"))
+    assert after("Bash", command="python -m harness run absent") == "" and after("Bash", command="ls") == ""
 
 
 @pytest.mark.spec("HAR-25")
@@ -835,8 +899,8 @@ def test_hooks_start_from_status_and_refuse_edits_that_skip_a_stage(toy):
     ("grep -c supported results/toy.json > /tmp/n", False),
     ("git add results/ && git status", False),
     ("sed -n 1,5p results/toy.json", False),
-    (".venv/bin/python -m harness run toy", False),
-    (".venv/bin/python -m harness paper", False),
+    (".venv/bin/python -m harness verify", False),
+    (".venv/bin/python -m harness report toy > /tmp/r.txt", False),
     ("rm -rf build/", False),
 ])
 def test_bash_hook_is_a_tripwire_on_the_guarded_locations(toy, command, denied):
@@ -855,7 +919,8 @@ def test_install_merges_hooks_and_keeps_the_projects_own(tmp_path):
     assert merged["PreToolUse"] == [own, *template["PreToolUse"]] and merged["Stop"] == [own, *template["Stop"]]
     assert merged["SessionStart"] == template["SessionStart"]
     assert [group["matcher"] for group in template["PreToolUse"]] == ["Edit,Write,MultiEdit,NotebookEdit", "Bash"]
-    assert set(template) == {"SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"}
+    assert set(template) == {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SubagentStop"}
+    assert template["PostToolUse"][0]["matcher"] == "Skill,Edit,Write,MultiEdit,NotebookEdit,Bash"
     assert all("-m harness hook" in group["hooks"][0]["command"] for groups in template.values() for group in groups)
     assert project.install(tmp_path) == [] and project.stale(tmp_path) == []
 
@@ -1049,3 +1114,49 @@ def test_router_asks_for_the_stage_when_a_prompt_touches_many(toy):
 def test_skills_stay_short():
     for skill in sorted((project.TEMPLATES / "dot-claude/skills").glob("*/SKILL.md")):
         assert len(skill.read_text().splitlines()) <= 60, skill.parent.name
+
+
+@pytest.mark.spec("HAR-29")
+def test_a_changed_module_needs_its_decision_and_recording_it_is_no_change_of_plan(small_run):
+    protocol, results, _, path = small_run
+    toy = protocol.parents[1]
+    manifest = json.loads(path.read_text())["manifest"]
+    (toy / "experiments/toy.py").write_text(TOY.replace("range(3)", "range(4)"))
+    owed = ("toy: module changed since its last run; add to `## Changes` in design/toy.md a line "
+            f"`- YYYY-MM-DD amendment|deviation {manifest['module_sha256'][:12]}: rationale`")
+    assert runner.plan_problems(toy, results, "toy") == [owed]
+    with pytest.raises(PermissionError):
+        runner.run("toy", protocol, results)
+    decision = f"- 2026-12-22 deviation {manifest['module_sha256'][:12]}: the grid needs a fourth cell to reach H1\n"
+    (toy / "design/toy.md").write_text(DESIGN + "## Changes\n" + decision)
+    assert runner._design_sha(toy, "toy") == manifest["design_sha256"]
+    assert runner.plan_problems(toy, results, "toy") == []
+    (toy / "design/toy.md").write_text(DESIGN.replace("## Design\nH1 text.", "## Design\nFour cells.")
+                                       + "## Changes\n" + decision)
+    assert runner.plan_problems(toy, results, "toy") == [
+        owed.replace("module", "design").replace(manifest["module_sha256"][:12], manifest["design_sha256"][:12])]
+
+
+@pytest.mark.spec("HAR-30")
+def test_prose_problems_flag_history_and_spare_results_and_the_artifact_section(fake_run, toy):
+    tex = ("\\section{Results}\n"
+           "Top-3 localisation is \\num{\\effectSize} against a chance level of \\num{0.2}.\n"
+           "We originally planned five detectors; the protocol was amended on 2026-12-19.\n"
+           "After the review we decided to rerun E3 (commit f3a9155, see results/e3_grid.json).\n"
+           "The decoder is from prior work~\\cite{amended2026} and Figure~\\ref{fig:results/grid}. % rerun later\n"
+           "The harness checks every number.\n"
+           "\\section{Artifact availability}\n"
+           "The run ledger and results/ are released; the pilot run of 2026-12-20 is included.\n"
+           "\\subsection{Deviations from the plan}\n"
+           "D was 97 and was replaced by 82 before any result.\n"
+           "\\section{Discussion}\n"
+           "Initially surprising, the gap persists.\n")
+    (toy / "paper/main.tex").write_text(tex)
+    assert runner.prose_problems(toy / "paper") == [
+        "main.tex:3: reads as project history, not as a result: 'originally'",
+        "main.tex:4: reads as project history, not as a result: 'After the review'",
+        "main.tex:6: reads as project history, not as a result: 'harness'",
+        "main.tex:12: reads as project history, not as a result: 'Initially'"]
+    protocol, results, claims = fake_run
+    assert "main.tex:6: reads as project history, not as a result: 'harness'" in _failed(
+        runner.verify(protocol, results, claims, rerun=False))
