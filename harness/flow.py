@@ -79,9 +79,9 @@ def _number(value) -> str:
     return "not tested" if value is None else str(value)
 
 
-def _rule(proto: dict, ident: str) -> str:
+def _rule(proto: dict, ident: str, run_kind: str) -> str:
     try:
-        op, threshold, min_n = runner.rule_of({**proto["hypotheses"], **proto["gates"]}.get(ident))
+        op, threshold, min_n = runner.rule_of({**proto["hypotheses"], **proto["gates"]}.get(ident), run_kind)
     except ValueError as problem:
         return str(problem)
     return f"protocol rule: {op} {threshold} with n of at least {min_n}"
@@ -92,7 +92,7 @@ def power(proto: dict) -> str:
     lines = []
     for ident, entry in sorted({**proto["hypotheses"], **proto["gates"]}.items()):
         try:
-            op, threshold, min_n = runner.rule_of(entry)
+            op, threshold, min_n = runner.rule_of(entry, "confirmatory")
         except ValueError as problem:
             lines.append(f"{ident}: {problem}")
             continue
@@ -118,7 +118,7 @@ def report(root: Path, name: str) -> str:
         basis, where = "stated by the experiment, no evidence entry", "verdicts"
         if isinstance(leaf, dict) and "value" in leaf:
             where = "evidence"
-            basis = f"{_number(leaf.get('value'))}, n={leaf.get('n')}; {_rule(proto, path[0])}"
+            basis = f"{_number(leaf.get('value'))}, n={leaf.get('n')}; {_rule(proto, path[0], man.get('run_kind'))}"
         lines.append(f"Verdict {'/'.join(path)}: {verdict} ({basis}) [{at}/payload/{where}/{'/'.join(path)}]")
     for index, control in enumerate(payload.get("controls", [])):
         numbers = ", ".join(f"{k}={v}" for k, v in sorted(control.items()) if k not in ("name", "kind"))

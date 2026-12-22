@@ -193,7 +193,9 @@ def test_control_tolerances_hand_computed():
     assert not runner._control_ok({"kind": "min", "value": 0.99}, limits)
     assert runner._control_ok({"kind": "zero_mean", "mean": -0.4, "se": 0.1, "n": 9}, limits)
     assert not runner._control_ok({"kind": "zero_mean", "mean": 0.41, "se": 0.1, "n": 9}, limits)
-    assert not runner._control_ok({"kind": "zero_mean", "mean": 0.0, "se": 0.0, "n": 9}, limits)
+    assert runner._control_ok({"kind": "zero_mean", "mean": 0.0, "se": 0.0, "n": 9}, limits)
+    assert not runner._control_ok({"kind": "zero_mean", "mean": 0.001, "se": 0.0, "n": 9}, limits)
+    assert not runner._control_ok({"kind": "zero_mean", "mean": 0.0, "se": -0.1, "n": 9}, limits)
     assert not runner._control_ok({"kind": "zero_mean", "mean": 0.0, "se": 0.1}, limits)
     assert not runner._control_ok({"kind": "binomial", "hits": 0, "n": 0, "expected": 0.1}, limits)
     assert not runner._control_ok({"kind": "binomial", "hits": 5, "n": 5, "expected": 1.0}, limits)
@@ -689,24 +691,40 @@ def test_verify_fails_a_result_without_the_three_controls(toy, monkeypatch):
 @pytest.mark.spec("HAR-22")
 def test_derive_hand_cases():
     entry = {"min": 0.2, "rule": {"op": ">=", "threshold": "min", "min_n": 30}}
-    assert runner.rule_of(entry) == (">=", 0.2, 30)
-    assert runner.rule_of({"rule": {"op": "<", "threshold": 5, "min_n": 1}}) == ("<", 5, 1)
-    assert runner.derive({"value": 0.2, "n": 30}, entry) == "supported"
-    assert runner.derive({"value": 0.19, "n": 30}, entry) == "refuted"
-    assert runner.derive({"value": 0.9, "n": 29}, entry) == "not_tested"
-    assert runner.derive({"value": 0.9, "n": 40, "tested": False}, entry) == "not_tested"
-    assert runner.derive({"value": None, "n": 40}, entry) == "not_tested"
+    assert runner.rule_of(entry, "pilot") == (">=", 0.2, 30)
+    assert runner.rule_of({"rule": {"op": "<", "threshold": 5, "min_n": 1}}, "pilot") == ("<", 5, 1)
+    assert runner.derive({"value": 0.2, "n": 30}, entry, "confirmatory") == "supported"
+    assert runner.derive({"value": 0.19, "n": 30}, entry, "confirmatory") == "refuted"
+    assert runner.derive({"value": 0.9, "n": 29}, entry, "confirmatory") == "not_tested"
+    assert runner.derive({"value": 0.9, "n": 40, "tested": False}, entry, "confirmatory") == "not_tested"
+    assert runner.derive({"value": None, "n": 40}, entry, "confirmatory") == "not_tested"
     below = {"max": 0.9, "rule": {"op": "<", "threshold": "max", "min_n": 2}}
-    assert runner.derive({"value": 0.9, "n": 2}, below) == "refuted"
-    assert runner.derive({"value": 0.89, "n": 2}, below) == "supported"
+    assert runner.derive({"value": 0.9, "n": 2}, below, "confirmatory") == "refuted"
+    assert runner.derive({"value": 0.89, "n": 2}, below, "confirmatory") == "supported"
     for broken in ({"min": 0.2}, None, {"rule": {"op": "==", "threshold": 1, "min_n": 1}},
                    {"rule": {"op": ">=", "threshold": "absent", "min_n": 1}},
                    {"rule": {"op": ">=", "threshold": 1}}, {"rule": {"op": ">=", "threshold": True, "min_n": 1}}):
         with pytest.raises(ValueError):
-            runner.derive({"value": 0.9, "n": 40}, broken)
+            runner.derive({"value": 0.9, "n": 40}, broken, "confirmatory")
     for leaf in ({"value": 0.9}, {"value": 0.9, "n": 0}, {"value": 0.9, "n": True}, {"value": "high", "n": 40}):
         with pytest.raises(ValueError):
-            runner.derive(leaf, entry)
+            runner.derive(leaf, entry, "confirmatory")
+    kinds = {"min": 0.2, "rule": {"op": ">=", "threshold": "min", "min_n": {"pilot": 7, "confirmatory": 20}}}
+    assert runner.rule_of(kinds, "pilot") == (">=", 0.2, 7) and runner.rule_of(kinds, "confirmatory") == (">=", 0.2, 20)
+    assert runner.derive({"value": 0.5, "n": 10}, kinds, "pilot") == "supported"
+    assert runner.derive({"value": 0.5, "n": 10}, kinds, "confirmatory") == "not_tested"
+    with pytest.raises(ValueError):
+        runner.rule_of({"rule": {"op": ">=", "threshold": 1, "min_n": {"pilot": 7}}}, "confirmatory")
+    margin = {"margin": 0.05, "rule": {"op": "<", "threshold": "margin", "min_n": 50,
+                                       "refuted": {"op": ">", "threshold": "margin"}}}
+    # shortfall interval [lower, upper]: below the margin, above it, or across it
+    assert runner.derive({"value": 0.04, "refuted_value": -0.01, "n": 50}, margin, "pilot") == "supported"
+    assert runner.derive({"value": 0.12, "refuted_value": 0.06, "n": 50}, margin, "pilot") == "refuted"
+    assert runner.derive({"value": 0.08, "refuted_value": 0.01, "n": 50}, margin, "pilot") == "not_tested"
+    assert runner.derive({"value": 0.08, "refuted_value": None, "n": 50}, margin, "pilot") == "not_tested"
+    with pytest.raises(ValueError):
+        malformed = {**margin, "rule": {**margin["rule"], "refuted": {"op": "!="}}}
+        runner.derive({"value": 0.08, "n": 50}, malformed, "pilot")
 
 
 @pytest.mark.spec("HAR-22", "HAR-6")

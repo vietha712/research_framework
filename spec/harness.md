@@ -42,8 +42,9 @@ Each control in a payload is checked against the protocol tolerances: `binomial`
 `z_max` standard deviations of `n * expected`, `min` at least `oracle_min`, `zero_mean`
 within `z_max` standard errors of zero. An unknown kind fails, and so does a control that
 is not well formed: a `binomial` needs `n` of at least 1, `expected` strictly between 0 and
-1 and `hits` between 0 and `n`; a `zero_mean` needs `n` of at least 1 and a standard error
-above zero, so a placebo without variance proves nothing; a `min` needs a number.
+1 and `hits` between 0 and `n`; a `zero_mean` needs `n` of at least 1 and a standard error that
+is not negative (with a standard error of zero the mean must be exactly zero, which is the
+form of a placebo that repeats a deterministic step); a `min` needs a number.
 
 Source: VISION.md, "What counts as evidence" 4
 Code: `harness.runner.assess`
@@ -286,12 +287,18 @@ Code: `harness.runner.shape_problems`
 ## HAR-22 A verdict follows from its evidence under the protocol's rule
 The rule that decides a hypothesis or gate is part of its protocol entry and nowhere
 else: `"rule": {"op": "<" | "<=" | ">" | ">=", "threshold": number or the name of another
-key of the same entry, "min_n": positive integer}`. `rule_of` returns the operator, the
-resolved threshold and `min_n`, and raises when the entry has no well-formed rule. A
+key of the same entry, "min_n": positive integer}`. `min_n` may instead be
+`{"pilot": integer, "confirmatory": integer}` when the two kinds of run plan different
+counts. `rule_of` returns the operator, the resolved threshold and the `min_n` of the
+given run kind, and raises when the entry has no well-formed rule. A rule may hold
+`"refuted": {"op", "threshold"}`, a second comparison for the refuted side; the leaf then
+also carries `refuted_value`, and a result that meets neither comparison is `not_tested`:
+this is how a non-inferiority test keeps its inconclusive outcome. A
 payload may carry `evidence`, a tree shaped like `verdicts`; a leaf is
 `{"value": number or null, "n": positive integer}` and optionally `"tested": false`.
-`derive` returns `not_tested` when `tested` is false, the value is null or `n` is below
-`min_n`, otherwise `supported` when `value op threshold` holds, otherwise `refuted`; the
+`derive` returns `not_tested` when `tested` is false, a value is null or `n` is below
+`min_n`, otherwise `supported` when `value op threshold` holds, otherwise `refuted` (with a
+`refuted` comparison: only when that one holds for `refuted_value`); the
 rule is that of the hypothesis the leaf sits under. `assess` fails a result when a leaf
 is malformed, when the protocol states no rule for its hypothesis, or when the derived
 verdict is not the one stored at the same place in `verdicts`. A claim is backed (HAR-6)

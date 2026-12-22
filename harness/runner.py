@@ -200,7 +200,10 @@ def rule_problems(proto: dict) -> list:
     out = []
     for ident, entry in sorted({**proto.get("hypotheses", {}), **proto.get("gates", {})}.items()):
         try:
-            _, threshold, min_n = rule_of(entry)
+            _, threshold, min_n = rule_of(entry, "confirmatory")
+            rule_of(entry, "pilot")
+            if "refuted" in entry["rule"]:
+                _comparison(entry, entry["rule"]["refuted"])
         except ValueError as problem:
             out.append(f"protocol: {ident}: {problem}")
             continue
@@ -318,27 +321,40 @@ def _quantity(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def rule_of(entry: dict) -> tuple:
-    """(operator, threshold, min_n) of a protocol hypothesis or gate; raises when its `rule` is absent or malformed."""
+def _comparison(entry: dict, rule) -> tuple:
+    named = rule.get("threshold") if isinstance(rule, dict) else None
+    threshold = entry.get(named) if isinstance(named, str) else named
+    if not isinstance(rule, dict) or rule.get("op") not in OPS or not _quantity(threshold):
+        raise ValueError("its protocol rule needs op (one of " + ", ".join(OPS) + "), a numeric threshold and min_n")
+    return rule["op"], threshold
+
+
+def rule_of(entry: dict, run_kind: str) -> tuple:
+    """(operator, threshold, min_n for the run kind) of a protocol hypothesis or gate; raises on a malformed rule."""
     rule = entry.get("rule") if isinstance(entry, dict) else None
     if not isinstance(rule, dict):
         raise ValueError("the protocol states no rule for it")
-    threshold = entry.get(rule.get("threshold")) if isinstance(rule.get("threshold"), str) else rule.get("threshold")
-    if rule.get("op") not in OPS or not _quantity(threshold) or not _count(rule.get("min_n")):
+    op, threshold = _comparison(entry, rule)
+    min_n = rule["min_n"].get(run_kind) if isinstance(rule.get("min_n"), dict) else rule.get("min_n")
+    if not _count(min_n):
         raise ValueError("its protocol rule needs op (one of " + ", ".join(OPS) + "), a numeric threshold and min_n")
-    return rule["op"], threshold, rule["min_n"]
+    return op, threshold, min_n
 
 
-def derive(leaf: dict, entry: dict) -> str:
+def derive(leaf: dict, entry: dict, run_kind: str) -> str:
     """The verdict that follows from an evidence leaf under the rule the protocol states for its hypothesis."""
-    op, threshold, min_n = rule_of(entry)
+    op, threshold, min_n = rule_of(entry, run_kind)
+    other = _comparison(entry, entry["rule"]["refuted"]) if "refuted" in entry["rule"] else None
     if not _count(leaf.get("n")):
         raise ValueError("evidence needs n, the number of units behind the value")
-    if leaf.get("value") is not None and not _quantity(leaf["value"]):
+    values = [leaf.get("value"), *([leaf.get("refuted_value")] if other else [])]
+    if any(value is not None and not _quantity(value) for value in values):
         raise ValueError("the evidence value is not a number")
-    if leaf.get("tested") is False or leaf.get("value") is None or leaf["n"] < min_n:
+    if leaf.get("tested") is False or None in values or leaf["n"] < min_n:
         return "not_tested"
-    return "supported" if OPS[op](leaf["value"], threshold) else "refuted"
+    if OPS[op](leaf["value"], threshold):
+        return "supported"
+    return "refuted" if other is None or OPS[other[0]](leaf["refuted_value"], other[1]) else "not_tested"
 
 
 def shape_problems(manifest: dict, payload: dict) -> list:
@@ -360,7 +376,7 @@ def _control_ok(c: dict, limits: dict) -> bool:
     if c["kind"] == "min":
         return _quantity(c.get("value")) and c["value"] >= limits["oracle_min"]
     if c["kind"] == "zero_mean":
-        formed = _quantity(c.get("mean")) and _quantity(c.get("se")) and c["se"] > 0 and _count(c.get("n"))
+        formed = _quantity(c.get("mean")) and _quantity(c.get("se")) and c["se"] >= 0 and _count(c.get("n"))
         return formed and abs(c["mean"]) <= limits["z_max"] * c["se"]
     return False
 
@@ -407,7 +423,8 @@ def _result_checks(name: str, doc: dict, proto: dict, results: Path, current: di
     checks += [(problem, False, "") for problem in shape_problems(man, payload)]
     for path, leaf in _leaves(payload.get("evidence", {})):
         try:
-            ok, detail = derive(leaf, current["rules"].get(path[0])) == _lookup(payload["verdicts"], path), ""
+            derived = derive(leaf, current["rules"].get(path[0]), man.get("run_kind"))
+            ok, detail = derived == _lookup(payload["verdicts"], path), ""
         except ValueError as problem:
             ok, detail = False, str(problem)
         checks.append((f"verdict {'/'.join(path)} follows from its evidence", ok, detail))
