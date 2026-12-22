@@ -22,22 +22,31 @@ starts only when the one before it has produced its output.
 | 6 | `/verify-results` | the report | `harness verify` passes |
 | 7 | `/write-paper` | claim, macro, sentence | claim prints `backed`, paper compiles |
 
-No code before stage 3 is done: an experiment module without a complete design record
-fails `harness check`. Going back a stage is normal; skipping one is not.
+The stage of each experiment is derived from the files, not remembered:
+`python -m harness status` prints it, with the next command and what blocks it. A session
+starts from that text, and each request is matched to its skill, by hooks. Load the skill
+that is named before any other tool call. Going back a stage is normal; skipping one is
+refused: the module of an experiment cannot be written before its design record is complete.
 
 ```bash
 .venv/bin/ruff check .                        # lint, including commented-out code
 .venv/bin/python -m pytest -q                 # the project's unit tests
+.venv/bin/python -m harness status            # stage of every experiment, next command, what blocks it
 .venv/bin/python -m harness check             # spec tracing, design gate, comment share, managed files
 .venv/bin/python -m harness run [name]        # the only way a result file is written
 .venv/bin/python -m harness verify            # must pass before any number is reported
+.venv/bin/python -m harness report [name]     # the text to quote when a result is reported
 .venv/bin/python -m harness paper             # the only way paper/generated/ is written
 ```
 
 ## Rules
 
-* Report what `verify` and the result file say, including refuted and not-tested
-  hypotheses. A refuted hypothesis is a result, not a bug to fix.
+* Report what `verify` and `report` print, including refuted and not-tested hypotheses. A
+  number that `report` does not print is not stated. A refuted hypothesis is a result, not
+  a bug to fix: it enters the paper as a claim that expects `refuted`.
+* A verdict counts when the harness derives it from a stored value, a protocol threshold
+  and the number of units behind it (`evidence`). A verdict the experiment only states
+  backs no claim.
 * Never change `VISION.md`, the protocol, a test expectation or a control tolerance to
   make something pass. Propose the change and stop on that item.
 * Never write or edit files in `results/` or `paper/generated/`. Never call synthetic
@@ -54,5 +63,9 @@ fails `harness check`. Going back a stage is normal; skipping one is not.
 * The harness is an installed package that knows nothing about this project. A change to
   how results are run, verified or traced is made in the framework repository through its
   own spec and tests, never by working around it here.
+* When `[tool.harness]` enables `splits` or `mlsec = true`, follow Arp et al. (USENIX
+  Security 2022) P1–P10 without exception: never read test-split data during pilot runs,
+  never tune thresholds or calibration on test data, document P1–P10 in every design
+  record's `## Pitfalls` section, and never disable `mlsec` or `splits` in `pyproject.toml`.
 
 `research-vision` is not a stage: it applies throughout and guards scope and changes of direction.

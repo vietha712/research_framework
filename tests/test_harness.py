@@ -1,12 +1,14 @@
+import io
 import json
 import os
 import sys
 import types
+import uuid
 from pathlib import Path
 
 import pytest
 
-from harness import project, runner, trace, vision
+from harness import flow, hooks, mlsec, observe, project, runner, trace, vision
 
 ROOT = Path(__file__).resolve().parents[1]
 TOY = '''DATA_KIND = "synthetic"
@@ -17,8 +19,14 @@ INPUTS = ["data/capture.bin"]
 def run(proto):
     values = [proto["seed"] + i * proto["toy"]["step"] for i in range(3)]
     return {"cells": [{"value": v} for v in values], "verdicts": {"H1": "supported"},
-            "controls": [{"name": "oracle", "kind": "min", "value": 1.0}]}
+            "controls": [{"name": "chance", "kind": "binomial", "hits": 10, "n": 100, "expected": 0.1},
+                         {"name": "oracle", "kind": "min", "value": 1.0},
+                         {"name": "placebo", "kind": "zero_mean", "mean": 0.0, "se": 0.1}]}
 '''
+CONTROLS = [{"name": "chance", "kind": "binomial", "hits": 10, "n": 100, "expected": 0.1},
+            {"name": "oracle", "kind": "min", "value": 1.0},
+            {"name": "placebo", "kind": "zero_mean", "mean": 0.0, "se": 0.1}]
+EVIDENCE = {"H1": {"value": 0.25, "op": ">=", "threshold": ["hypotheses", "H1", "min"], "n": 40}}
 DESIGN = "".join(f"## {s}\nH1 text.\n\n" for s in trace.DESIGN_SECTIONS)
 PROTOCOL = {"seed": 1, "toy": {"step": 0.5}, "hypotheses": {"H1": {"min": 0.2}}, "gates": {},
             "controls": {"z_max": 4, "oracle_min": 1.0}}
@@ -59,6 +67,16 @@ def _failed(checks):
     return [label for label, ok, _ in checks if not ok]
 
 
+def _real(toy, run_kind="confirmatory", payload=None, inputs=("data/capture.bin",)):
+    """A module on real data that opens its listed inputs and returns `payload`."""
+    def run(proto):
+        for path in inputs:
+            (toy / path).read_bytes()
+        return payload or {"verdicts": {"H1": "supported"}, "evidence": EVIDENCE,
+                           "effect": {"size": 0.25, "missing": None}, "controls": CONTROLS}
+    return types.SimpleNamespace(DATA_KIND="real", RUN_KIND=run_kind, INPUTS=list(inputs), run=run)
+
+
 @pytest.mark.spec("HAR-12")
 def test_project_is_found_from_the_working_directory(toy, monkeypatch):
     (toy / "experiments/deep").mkdir()
@@ -78,8 +96,11 @@ def test_run_writes_payload_and_manifest(small_run):
     assert doc["payload"]["cells"] == [{"value": 1}, {"value": 1.5}, {"value": 2.0}]
     assert doc["manifest"]["run_kind"] == "pilot"
     assert doc["manifest"]["inputs"] == {"data/capture.bin": runner._sha(b"frames")}
-    assert set(doc["manifest"]) == {"experiment", "data_kind", "run_kind", "inputs", "protocol_sha256", "code_sha256",
-                                    "environment_sha256", "payload_sha256", "git_commit", "git_dirty"}
+    assert doc["manifest"]["inputs_read"] == []
+    assert doc["manifest"]["design_sha256"] == runner._sha(DESIGN.encode())
+    assert set(doc["manifest"]) == {"experiment", "data_kind", "run_kind", "inputs", "inputs_read", "design_sha256",
+                                    "protocol_sha256", "code_sha256", "environment_sha256", "payload_sha256",
+                                    "git_commit", "git_dirty"}
     assert sorted(runner.registry()) == ["toy"]
 
 
@@ -170,9 +191,7 @@ def test_control_tolerances_hand_computed():
 @pytest.fixture
 def fake_run(toy, monkeypatch):
     """One instant experiment on real data whose only verdict is `supported`, with a claim that cites a number."""
-    payload = {"verdicts": {"H1": "supported"}, "effect": {"size": 0.25, "missing": None}, "controls": []}
-    monkeypatch.setattr(runner, "registry", lambda: {
-        "toy": types.SimpleNamespace(DATA_KIND="real", RUN_KIND="confirmatory", run=lambda proto: payload)})
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy)})
     protocol, claims = toy / "protocol/protocol.json", toy / "paper/claims.json"
     claims.write_text(json.dumps([{"id": "T", "text": "", "result": "toy", "verdict": ["H1"], "needs_data": "real",
                                    "in_paper": True, "numbers": {"effectSize": ["effect", "size"],
@@ -294,8 +313,10 @@ def test_install_writes_managed_files_and_keeps_project_text(tmp_path):
     assert rules.endswith("<!-- harness:end -->\n\n# Project rules\nKeep me.\n")
     settings = json.loads((tmp_path / ".claude/settings.json").read_text())
     assert settings["model"] == "x"
-    assert settings["permissions"]["deny"] == ["Edit(/data/**)", "Edit(/results/**)", "Edit(/paper/generated/**)"]
-    assert settings["permissions"]["ask"] == ["Edit(/VISION.md)", "Edit(/protocol/**)", "Edit(/tests/**)"]
+    assert settings["permissions"]["deny"] == [
+        "Edit(/data/**)", "Edit(/results/**)", "Edit(/paper/generated/**)", "Edit(/protocol/FROZEN.sha256)"]
+    assert settings["permissions"]["ask"] == [
+        "Edit(/VISION.md)", "Edit(/protocol/**)", "Edit(/tests/**)", "Edit(/pyproject.toml)", "Edit(/provenance/**)"]
     assert "VISION.md" in written and project.stale(tmp_path) == []
     (tmp_path / "VISION.md").write_text("the vision of the project\n")
     assert project.install(tmp_path) == [] and project.stale(tmp_path) == []
@@ -342,13 +363,11 @@ def test_inputs_are_hashed_and_a_swapped_input_fails(small_run):
 @pytest.mark.spec("HAR-15", "HAR-6")
 @pytest.mark.parametrize("run_kind, backed", [("confirmatory", True), ("pilot", False)])
 def test_only_a_confirmatory_run_backs_a_claim(toy, monkeypatch, run_kind, backed):
-    payload = {"verdicts": {"H1": "supported"}, "controls": []}
-    monkeypatch.setattr(runner, "registry", lambda: {
-        "toy": types.SimpleNamespace(DATA_KIND="real", RUN_KIND=run_kind, run=lambda proto: payload)})
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy, run_kind)})
     protocol, results, claims = toy / "protocol/protocol.json", toy / "results", toy / "paper/claims.json"
     runner.run("toy", protocol, results)
     labels = {label: detail for label, _, detail in runner.verify(protocol, results, claims)}
-    expected = "backed" if backed else "unbacked (verdict=supported, data=real, run=pilot)"
+    expected = "backed" if backed else "unbacked (verdict=supported, evidence=yes, data=real, run=pilot)"
     assert labels["claim T: not in paper unless backed"] == expected
 
 
@@ -381,11 +400,11 @@ Nobody measured it ([confirmed 2026-12-01](research_notes/gap.md)).
 Text.
 
 ## 5. Research questions
-| id | question | status | evidence |
-|---|---|---|---|
-| RQ1 | Does it? | supported | `results/real.json` |
-| RQ2 | How much? | open | |
-| RQ3 | Old one | superseded by RQ2 | |
+| id | question | status | evidence | hypothesis |
+|---|---|---|---|---|
+| RQ1 | Does it? | supported | `results/real.json` | H1 |
+| RQ2 | How much? | open | | H2 |
+| RQ3 | Old one | superseded by RQ2 | | |
 
 ## 6. Working assumptions
 Text.
@@ -406,7 +425,8 @@ NEEDS_EVIDENCE = "needs a real, confirmatory result file as evidence"
 
 
 def _result(data_kind, run_kind):
-    return json.dumps({"manifest": {"data_kind": data_kind, "run_kind": run_kind}, "payload": {}})
+    return json.dumps({"manifest": {"data_kind": data_kind, "run_kind": run_kind},
+                       "payload": {"verdicts": {"H1": {"arm": "supported"}, "H2": "refuted"}}})
 
 
 @pytest.mark.spec("HAR-16")
@@ -421,6 +441,8 @@ def _result(data_kind, run_kind):
     ("`results/real.json` |", "`results/pilot.json` |", [f"research question RQ1: supported {NEEDS_EVIDENCE}"]),
     ("`results/real.json` |", "`results/synthetic.json` |", [f"research question RQ1: supported {NEEDS_EVIDENCE}"]),
     ("| supported | `results/real.json` |", "| refuted | |", [f"research question RQ1: refuted {NEEDS_EVIDENCE}"]),
+    ("| supported | `results/real.json` |", "| refuted | `results/real.json` |",
+     ["research question RQ1: refuted is not a verdict of its hypothesis in results/real.json"]),
     ("| amendment | RQ2 narrowed | before results |", "| amendment | RQ2 narrowed | after results |",
      ["change log 2026-12-01: a change after results is a deviation, not an amendment"]),
     ("| 2026-12-01 | 1.0 | amendment | RQ2 narrowed | before results | research_notes/gap.md |",
@@ -448,3 +470,486 @@ def test_check_reads_the_vision_only_when_the_project_names_it(toy):
     seed_problems = project.check(toy)
     assert "VISION.md: survey note research_notes/topic.md does not exist" in seed_problems
     assert "VISION.md: change log YYYY-MM-DD: date is not YYYY-MM-DD" in seed_problems
+
+
+SPLITS = {"train": ["data/train1.bin"], "val": ["data/val1.bin"], "test": ["data/test1.bin"],
+          "timestamps": {"data/train1.bin": 100, "data/val1.bin": 200, "data/test1.bin": 300}}
+PITFALLS = "## Pitfalls\n" + "".join(f"- P{i}: handled.\n" for i in range(1, 11))
+MLSEC_PAYLOAD = {
+    "verdicts": {"H1": "supported"},
+    "controls": [{"name": "oracle", "kind": "min", "value": 1.0},
+                 {"name": "placebo", "kind": "zero_mean", "mean": 0.0, "se": 0.1}],
+    "calibration_split": "val",
+    "dataset_sources": ["vehicle_a"],
+    "exclusions": {"total": 10, "excluded": 1, "reasons": ["unaligned window"]},
+    "simple_baseline": "raw_residual",
+    "base_rate": {"n_units": 100, "prevalence": 0.05, "false_alarm_rate": 0.01},
+    "pr_auc": 0.85,
+    "validity": {"passed": True},
+    "threat_model": "single compromised endpoint, valid frames",
+}
+
+
+@pytest.mark.spec("HAR-17")
+def test_split_problems_catches_overlap_and_temporal_snooping(tmp_path):
+    assert mlsec.split_problems(tmp_path, "protocol/splits.json") == ["protocol/splits.json: missing"]
+    _write(tmp_path, {"protocol/splits.json": json.dumps(SPLITS)})
+    assert mlsec.split_problems(tmp_path, "protocol/splits.json") == []
+    assert mlsec.test_items(tmp_path / "protocol/splits.json") == {"data/test1.bin"}
+    bad_overlap = {**SPLITS, "val": ["data/val1.bin", "data/test1.bin"]}
+    _write(tmp_path, {"protocol/splits.json": json.dumps(bad_overlap)})
+    assert any("overlap" in p for p in mlsec.split_problems(tmp_path, "protocol/splits.json"))
+    bad_time = {**SPLITS, "timestamps": {"data/train1.bin": 100, "data/val1.bin": 400, "data/test1.bin": 300}}
+    _write(tmp_path, {"protocol/splits.json": json.dumps(bad_time)})
+    assert any("temporal" in p for p in mlsec.split_problems(tmp_path, "protocol/splits.json"))
+
+
+@pytest.mark.spec("HAR-17")
+def test_pilot_firewall_blocks_test_inputs_and_runtime_opens(toy, monkeypatch):
+    toml = '[tool.harness]\ncode = ["experiments"]\nspec = []\nsplits = "protocol/splits.json"\n'
+    _write(toy, {"pyproject.toml": toml,
+                 "protocol/splits.json": json.dumps(SPLITS),
+                 "data/train1.bin": "tr", "data/val1.bin": "va", "data/test1.bin": "te"})
+    protocol, results, claims = toy / "protocol/protocol.json", toy / "results", toy / "paper/claims.json"
+    monkeypatch.setattr(runner, "registry", lambda: {
+        "toy": types.SimpleNamespace(DATA_KIND="real", RUN_KIND="pilot", INPUTS=["data/test1.bin"],
+                                     run=lambda proto: {"verdicts": {"H1": "supported"}, "controls": CONTROLS})})
+    with pytest.raises(PermissionError):
+        runner.run("toy", protocol, results)
+
+    def snooping_run(proto):
+        (toy / "data/test1.bin").read_text()
+        return {"verdicts": {"H1": "supported"}, "controls": CONTROLS}
+
+    monkeypatch.setattr(runner, "registry", lambda: {
+        "toy": types.SimpleNamespace(DATA_KIND="real", RUN_KIND="pilot", INPUTS=["data/train1.bin"], run=snooping_run)})
+    with pytest.raises(PermissionError):
+        runner.run("toy", protocol, results)
+
+    def confirmatory_run(proto):
+        assert (toy / "data/test1.bin").read_text() == "te"
+        return {"verdicts": {"H1": "supported"}, "controls": CONTROLS}
+
+    monkeypatch.setattr(runner, "registry", lambda: {
+        "toy": types.SimpleNamespace(DATA_KIND="real", RUN_KIND="confirmatory", INPUTS=["data/test1.bin"],
+                                     run=confirmatory_run)})
+    out = runner.run("toy", protocol, results)
+    assert json.loads(out.read_text())["manifest"]["splits_sha256"] == runner._sha(
+        (toy / "protocol/splits.json").read_bytes())
+    assert _failed(runner.verify(protocol, results, claims)) == []
+    (toy / "protocol/splits.json").write_text(json.dumps({**SPLITS, "train": ["data/train2.bin"]}))
+    assert "toy: splits unchanged since run" in _failed(runner.verify(protocol, results, claims, rerun=False))
+
+
+@pytest.mark.spec("HAR-18")
+def test_mlsec_result_problems_enforces_arp_pitfalls(toy, monkeypatch):
+    man = {"data_kind": "real", "run_kind": "confirmatory", "splits_sha256": "abc"}
+    assert mlsec.result_problems(man, MLSEC_PAYLOAD) == []
+    assert mlsec.result_problems({**man, "run_kind": "pilot"}, {}) == []
+    bad_cases = [
+        ({**man, "splits_sha256": None}, MLSEC_PAYLOAD, "splits_sha256"),
+        (man, {**MLSEC_PAYLOAD, "calibration_split": "test"}, "calibration_split"),
+        (man, {**MLSEC_PAYLOAD, "dataset_sources": []}, "dataset_sources"),
+        (man, {**MLSEC_PAYLOAD, "exclusions": {"total": 5, "excluded": 1, "reasons": []}}, "exclusions"),
+        (man, {**MLSEC_PAYLOAD, "controls": [{"name": "oracle", "kind": "min", "value": 1.0}]}, "controls"),
+        (man, {**MLSEC_PAYLOAD, "simple_baseline": ""}, "simple_baseline"),
+        (man, {**MLSEC_PAYLOAD, "base_rate": {"n_units": 0}}, "base_rate"),
+        (man, {k: v for k, v in MLSEC_PAYLOAD.items() if k != "pr_auc"}, "imbalance"),
+        (man, {**MLSEC_PAYLOAD, "validity": {"passed": False}}, "validity"),
+        (man, {**MLSEC_PAYLOAD, "threat_model": ""}, "threat_model"),
+    ]
+    for m, payload, token in bad_cases:
+        assert any(token in p for p in mlsec.result_problems(m, payload)), f"expected {token}"
+
+    _write(toy, {"pyproject.toml": '[tool.harness]\ncode = ["experiments"]\nspec = []\n'
+                                   'splits = "protocol/splits.json"\nmlsec = true\n',
+                 "protocol/splits.json": json.dumps(SPLITS), "data/test1.bin": "te"})
+    protocol, results, claims = toy / "protocol/protocol.json", toy / "results", toy / "paper/claims.json"
+    monkeypatch.setattr(runner, "registry", lambda: {
+        "toy": _real(toy, payload={**MLSEC_PAYLOAD, "calibration_split": "test"}, inputs=("data/test1.bin",))})
+    runner.run("toy", protocol, results)
+    assert any("calibration_split" in f for f in _failed(runner.verify(protocol, results, claims, rerun=False)))
+
+
+@pytest.mark.spec("HAR-19", "HAR-14")
+def test_pitfall_audit_requires_p1_through_p10_when_mlsec_enabled(toy):
+    project.install(toy)
+    _write(toy, {"pyproject.toml": '[tool.harness]\ncode = ["experiments"]\nspec = []\n'
+                                   'splits = "protocol/splits.json"\nmlsec = true\n',
+                 "protocol/splits.json": json.dumps(SPLITS)})
+    assert any("Pitfalls" in p for p in project.check(toy))
+    (toy / "design/toy.md").write_text(DESIGN + PITFALLS.replace("- P4: handled.\n", ""))
+    assert mlsec.pitfall_problems(toy) == ["toy: Pitfalls section misses P4"]
+    (toy / "design/toy.md").write_text(DESIGN + PITFALLS)
+    assert mlsec.pitfall_problems(toy) == []
+    assert project.check(toy) == []
+
+
+@pytest.mark.spec("HAR-20")
+def test_watch_records_opens_of_forked_workers_too_and_refuses_forbidden(tmp_path):
+    _write(tmp_path, {"a.txt": "a", "c.txt": "c", "lib/mod.py": "x = 1\n", "guarded/x.json": "{}"})
+    with observe.watch(tmp_path, ("guarded",)) as seen:
+        (tmp_path / "a.txt").read_text()
+        (tmp_path / "lib/mod.py").read_text()
+        (tmp_path / "out.txt").write_text("o")
+        child = os.fork()
+        if child == 0:
+            (tmp_path / "c.txt").read_text()
+            os._exit(0)
+        os.waitpid(child, 0)
+        with pytest.raises(PermissionError):
+            (tmp_path / "guarded/x.json").read_text()
+    (tmp_path / "later.txt").write_text("not watched")
+    assert seen == {"reads": {"a.txt", "c.txt"}, "writes": {"out.txt"}}
+    assert observe.relative(tmp_path, "lib/../a.txt") == "a.txt"
+    assert observe.relative(tmp_path, tmp_path.parent / "b.txt") == "../b.txt"
+
+
+def _module(toy, body, data_kind="real", inputs=("data/capture.bin",)):
+    return types.SimpleNamespace(DATA_KIND=data_kind, RUN_KIND="confirmatory", INPUTS=list(inputs),
+                                 run=lambda proto: body() or {"verdicts": {"H1": "supported"}, "controls": CONTROLS})
+
+
+@pytest.mark.spec("HAR-20")
+def test_run_refuses_what_it_did_not_see_the_experiment_read(toy, monkeypatch):
+    protocol, results = toy / "protocol/protocol.json", toy / "results"
+    _write(toy, {"data/other.txt": "0.97", "results/toy.json": json.dumps({"payload": {"verdicts": {}}})})
+    capture, other = toy / "data/capture.bin", toy / "data/other.txt"
+    cases = [
+        (_module(toy, lambda: (capture.read_text(), other.read_text()) and None), "not in INPUTS: ['data/other.txt']"),
+        (_module(toy, lambda: (capture.read_text(), (toy / "cache.bin").write_text("c")) and None), "wrote files"),
+        (_module(toy, lambda: None, inputs=()), "real data needs INPUTS"),
+        (_module(toy, lambda: None), "none of its INPUTS was opened"),
+        (_module(toy, lambda: json.loads((results / "toy.json").read_text())["payload"]),
+         "may not open results/toy.json"),
+    ]
+    for module, message in cases:
+        monkeypatch.setattr(runner, "registry", lambda module=module: {"toy": module})
+        with pytest.raises(PermissionError) as refusal:
+            runner.run("toy", protocol, results)
+        assert message in str(refusal.value)
+        (toy / "cache.bin").unlink(missing_ok=True)
+    assert not (results / "ledger.jsonl").exists()
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _module(toy, lambda: None, data_kind="measured")})
+    with pytest.raises(ValueError):
+        runner.run("toy", protocol, results)
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy)})
+    out = runner.run("toy", protocol, results)
+    assert json.loads(out.read_text())["manifest"]["inputs_read"] == ["data/capture.bin"]
+
+
+@pytest.mark.spec("HAR-20", "HAR-2")
+def test_a_rerun_that_breaks_the_rules_fails_its_check(fake_run, monkeypatch):
+    protocol, results, claims = fake_run
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _module(protocol.parents[1], lambda: None)})
+    found = {label: detail for label, ok, detail in runner.verify(protocol, results, claims) if not ok}
+    assert found["toy: rerun reproduces payload"] == "toy: real data, but none of its INPUTS was opened"
+
+
+@pytest.mark.spec("HAR-21")
+def test_shape_problems_hand_cases():
+    good = {"verdicts": {"H1": {"arm": "supported"}, "H2": "not_tested"}, "controls": CONTROLS}
+    assert runner.shape_problems({"data_kind": "real", "inputs": {"a": "1"}}, good) == []
+    bad = {"verdicts": {"H1": {"arm": "strongly supported"}}, "controls": CONTROLS[1:2]}
+    assert runner.shape_problems({"data_kind": "real", "inputs": {}}, bad) == [
+        "verdict H1/arm is 'strongly supported', not one of supported, refuted, not_tested",
+        "no binomial control", "no zero_mean control", "real data without inputs"]
+    assert runner.shape_problems({"data_kind": "synthetic", "inputs": {}}, {"verdicts": {}}) == [
+        "no binomial control", "no min control", "no zero_mean control"]
+
+
+@pytest.mark.spec("HAR-21")
+def test_verify_fails_a_result_without_the_three_controls(toy, monkeypatch):
+    payload = {"verdicts": {"H1": "supported"}, "controls": []}
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy, payload=payload)})
+    protocol, results, claims = toy / "protocol/protocol.json", toy / "results", toy / "paper/claims.json"
+    runner.run("toy", protocol, results)
+    assert _failed(runner.verify(protocol, results, claims)) == [
+        "toy: no binomial control", "toy: no min control", "toy: no zero_mean control"]
+
+
+@pytest.mark.spec("HAR-22")
+def test_derive_hand_cases():
+    path = ["hypotheses", "H1", "min"]
+    # the protocol holds 0.2 at hypotheses.H1.min
+    assert runner.derive({"value": 0.2, "op": ">=", "threshold": path, "n": 1}, PROTOCOL) == "supported"
+    assert runner.derive({"value": 0.2, "op": ">", "threshold": path, "n": 9}, PROTOCOL) == "refuted"
+    assert runner.derive({"value": 0.19, "op": "<", "threshold": path, "n": 9}, PROTOCOL) == "supported"
+    assert runner.derive({"value": 0.21, "op": "<=", "threshold": path, "n": 9}, PROTOCOL) == "refuted"
+    untested = {"value": 0.9, "op": ">=", "threshold": path, "n": 3, "tested": False}
+    assert runner.derive(untested, PROTOCOL) == "not_tested"
+    assert runner.derive({"value": None, "op": ">=", "threshold": path, "n": 3}, PROTOCOL) == "not_tested"
+    for leaf in ({"value": 0.9, "op": "==", "threshold": path, "n": 9},
+                 {"value": 0.9, "op": ">=", "threshold": ["seed", "x"], "n": 9},
+                 {"value": 0.9, "op": ">=", "threshold": ["hypotheses", "H1"], "n": 9},
+                 {"value": 0.9, "op": ">=", "n": 9},
+                 {"value": 0.9, "op": ">=", "threshold": path}, {"value": 0.9, "op": ">=", "threshold": path, "n": 0}):
+        with pytest.raises(ValueError):
+            runner.derive(leaf, PROTOCOL)
+
+
+@pytest.mark.spec("HAR-22", "HAR-6")
+@pytest.mark.parametrize("payload, failed, claim", [
+    ({"verdicts": {"H1": "supported"}, "controls": CONTROLS}, [],
+     "unbacked (verdict=supported, evidence=no, data=real, run=confirmatory)"),
+    ({"verdicts": {"H1": "supported"}, "controls": CONTROLS,
+      "evidence": {"H1": {"value": 0.1, "op": ">=", "threshold": ["hypotheses", "H1", "min"], "n": 40}}},
+     ["toy: verdict H1 follows from its evidence"],
+     "unbacked (verdict=supported, evidence=yes, data=real, run=confirmatory)"),
+    ({"verdicts": {"H1": "supported"}, "controls": CONTROLS,
+      "evidence": {"H1": {"value": 0.9, "op": ">=", "threshold": ["hypotheses", "H9", "min"], "n": 40}}},
+     ["toy: verdict H1 follows from its evidence"],
+     "unbacked (verdict=supported, evidence=yes, data=real, run=confirmatory)"),
+    ({"verdicts": {"H1": "supported"}, "controls": CONTROLS, "evidence": EVIDENCE}, [], "backed"),
+])
+def test_a_stated_verdict_backs_nothing_without_evidence_that_derives_it(toy, monkeypatch, payload, failed, claim):
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy, payload=payload)})
+    protocol, results, claims = toy / "protocol/protocol.json", toy / "results", toy / "paper/claims.json"
+    runner.run("toy", protocol, results)
+    checks = runner.verify(protocol, results, claims)
+    assert _failed(checks) == failed
+    assert {label: detail for label, _, detail in checks}["claim T: not in paper unless backed"] == claim
+
+
+@pytest.mark.spec("HAR-23")
+def test_ledger_chains_runs_and_a_file_run_did_not_write_fails(small_run):
+    protocol, results, claims, path = small_run
+    runner.run("toy", protocol, results)
+    lines = (results / "ledger.jsonl").read_text().splitlines()
+    first, second = map(json.loads, lines)
+    assert first["previous"] == "" and second["previous"] == runner._sha(lines[0].encode())
+    assert first["payload_sha256"] == json.loads(path.read_text())["manifest"]["payload_sha256"]
+    assert set(first) == {*runner.LEDGER_KEYS, "previous"}
+    assert runner.runs(results, "toy") == [first, second] and runner.runs(results, "other") == []
+    assert runner.ledger_problems(results) == []
+    doc = json.loads(path.read_text())
+    doc["payload"]["cells"][0]["value"] = 0.99
+    doc["manifest"]["payload_sha256"] = runner._payload_sha(doc["payload"])
+    path.write_text(json.dumps(doc))
+    assert _failed(runner.verify(protocol, results, claims, rerun=False)) == ["toy: written by run (last ledger line)"]
+    (results / "ledger.jsonl").write_text(lines[1] + "\n")
+    assert runner.ledger_problems(results) == ["ledger line 1: does not follow the line before it"]
+    assert "ledger line 1: does not follow the line before it" in _failed(
+        runner.verify(protocol, results, claims, rerun=False))
+
+
+@pytest.mark.spec("HAR-23")
+def test_design_changed_after_the_run_and_a_relabelled_pilot_fail(toy, monkeypatch):
+    protocol, results, claims = toy / "protocol/protocol.json", toy / "results", toy / "paper/claims.json"
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy, "pilot")})
+    runner.run("toy", protocol, results)
+    assert _failed(runner.verify(protocol, results, claims)) == []
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy, "confirmatory")})
+    runner.run("toy", protocol, results)
+    checks = runner.verify(protocol, results, claims)
+    assert _failed(checks) == ["toy: not a relabelled pilot"]
+    assert {label: detail for label, _, detail in checks}["claim T: not in paper unless backed"].startswith("unbacked")
+    (toy / "design/toy.md").write_text(DESIGN.replace("## Prediction\nH1 text.", "## Prediction\nH1, as seen."))
+    assert "toy: design unchanged since run" in _failed(runner.verify(protocol, results, claims, rerun=False))
+
+
+GATES = ("# Vision\n\n## Gates\n| Gate | Date | Passes if |\n|---|---|---|\n"
+         "| G0 | 2027-01-10 | a |\n| G1 | 2027-02-07 | b |\n")
+
+
+@pytest.mark.spec("HAR-24")
+def test_stages_follow_the_proof_on_disk(toy, monkeypatch):
+    _write(toy, {"design/idea.md": "## Question\nH1 text.\n", "VISION.md": GATES})
+    rows = {row["name"]: row for row in flow.stages(toy)}
+    assert rows["toy"] == {"name": "toy", "proof": ["design", "code"], "next": "/run-experiment",
+                           "blocked": ["no result file"]}
+    assert rows["idea"]["proof"] == [] and rows["idea"]["next"] == "/design"
+    assert rows["idea"]["blocked"] == [f"design has no {s}" for s in trace.DESIGN_SECTIONS[1:]]
+    assert flow.design_gate(toy, "toy") == []
+    assert flow.design_gate(toy, "absent")[-1] == "absent: Question names no protocol hypothesis"
+    (toy / "design/idea.md").write_text(DESIGN)
+    assert {r["name"]: r for r in flow.stages(toy)}["idea"] == {
+        "name": "idea", "proof": ["design"], "next": "/write-code", "blocked": ["no module experiments/idea.py"]}
+    runner.run("toy", toy / "protocol/protocol.json", toy / "results")
+    row = flow.stages(toy)[1]
+    assert row["proof"] == ["design", "code", "run", "verify"] and row["next"] == "/write-paper"
+    assert row["blocked"] == ["claim T unbacked (verdict=supported, evidence=no, data=synthetic, run=pilot)"]
+    (toy / "protocol/protocol.json").write_text(json.dumps({**PROTOCOL, "seed": 2}))
+    row = flow.stages(toy)[1]
+    assert row["proof"] == ["design", "code", "run"] and row["next"] == "/verify-results"
+    assert row["blocked"] == ["protocol unchanged since run"]
+    assert flow.status(toy, "2027-01-11") == (
+        "Research flow, derived from the files (python -m harness status). VISION.md fixes the direction.\n"
+        "gate date passed: G0 2027-01-10\nnext gate: G1 2027-02-07\n"
+        "idea: proof for [design], next /write-code, blocked by: no module experiments/idea.py\n"
+        "toy: proof for [design code run], next /verify-results, blocked by: protocol unchanged since run\n")
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy)})
+    runner.run("toy", toy / "protocol/protocol.json", toy / "results")
+    assert flow.stages(toy)[1] == {"name": "toy", "proof": ["design", "code", "run", "verify", "claim"],
+                                   "next": "-", "blocked": []}
+
+
+def _decision(text):
+    return json.loads(text)["hookSpecificOutput"].get("permissionDecision") if text else None
+
+
+@pytest.mark.spec("HAR-25")
+def test_hooks_start_from_status_and_refuse_edits_that_skip_a_stage(toy):
+    def edit(path, tool="Edit", session="s1"):
+        return hooks.respond({"hook_event_name": "PreToolUse", "tool_name": tool, "session_id": session,
+                              "tool_input": {"file_path": str(toy / path)}}, toy)
+
+    assert hooks.respond({"hook_event_name": "SessionStart", "source": "compact"}, toy) == flow.status(toy)
+    assert hooks.respond({"hook_event_name": "Stop"}, toy) == ""
+    for path in ("results/toy.json", "results/ledger.jsonl", "paper/generated/numbers.tex", "protocol/FROZEN.sha256"):
+        assert _decision(edit(path, "Write")) == "deny"
+    refusal = json.loads(edit("experiments/new.py", "Write"))["hookSpecificOutput"]
+    assert refusal["permissionDecision"] == "deny"
+    assert "design/new.md is incomplete" in refusal["permissionDecisionReason"]
+    (toy / "design/new.md").write_text(DESIGN)
+    session = uuid.uuid4().hex
+    first = json.loads(edit("experiments/new.py", "Write", session))["hookSpecificOutput"]
+    assert "permissionDecision" not in first and "`run-experiment` skill" in first["additionalContext"]
+    assert edit("experiments/toy.py", "Edit", session) == ""
+    assert "`write-paper` skill" in edit("paper/main.tex", "Edit", session)
+    assert "`research-vision` skill" in edit("protocol/protocol.json", "Edit", session)
+    assert "`design` skill" in edit("design/new.md", "Edit", session)
+    assert edit("README.md", "Edit", session) == ""
+    (toy / "pyproject.toml").write_text('[tool.harness]\ncode = ["experiments", "lib"]\nspec = ["lib"]\n')
+    assert "`write-code` skill" in edit("lib/mod.py", "Edit", session)
+    assert edit("experiments/_shared.py", "Write", session) == ""
+
+
+@pytest.mark.spec("HAR-25")
+@pytest.mark.parametrize("command, denied", [
+    ("echo '{}' > results/toy.json", True),
+    ("python make.py >> ./results/ledger.jsonl", True),
+    ("rm -f results/toy.json", True),
+    ("mv /tmp/new.json results/toy.json", True),
+    ("sed -i 's/refuted/supported/' results/toy.json", True),
+    ("cp /tmp/x.json results/toy.json", True),
+    ("echo 1 | tee paper/generated/numbers.tex", True),
+    ("git checkout HEAD~1 -- results/", True),
+    ("sha256sum protocol/protocol.json > protocol/FROZEN.sha256", True),
+    ("python -c \"import pathlib; pathlib.Path('results/toy.json').write_text('{}')\"", True),
+    ("ls results && rm results/toy.json", True),
+    ("cat results/toy.json", False),
+    ("ls -la results/ paper/generated/", False),
+    ("cp results/toy.json /tmp/x.json", False),
+    ("grep -c supported results/toy.json > /tmp/n", False),
+    ("git add results/ && git status", False),
+    ("sed -n 1,5p results/toy.json", False),
+    (".venv/bin/python -m harness run toy", False),
+    (".venv/bin/python -m harness paper", False),
+    ("rm -rf build/", False),
+])
+def test_bash_hook_is_a_tripwire_on_the_guarded_locations(toy, command, denied):
+    event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
+    answer = hooks.respond(event, toy)
+    assert (_decision(answer) == "deny") is denied
+
+
+@pytest.mark.spec("HAR-25", "HAR-13")
+def test_install_merges_hooks_and_keeps_the_projects_own(tmp_path):
+    own = {"matcher": "Bash", "hooks": [{"type": "command", "command": "true"}]}
+    _write(tmp_path, {".claude/settings.json": json.dumps({"hooks": {"PreToolUse": [own], "Stop": [own]}})})
+    project.install(tmp_path)
+    merged = json.loads((tmp_path / ".claude/settings.json").read_text())["hooks"]
+    template = json.loads((project.TEMPLATES / "dot-claude/settings.json").read_text())["hooks"]
+    assert merged["PreToolUse"] == [own, *template["PreToolUse"]] and merged["Stop"] == [own]
+    assert merged["SessionStart"] == template["SessionStart"]
+    assert [group["matcher"] for group in template["PreToolUse"]] == ["Edit,Write,MultiEdit,NotebookEdit", "Bash"]
+    assert set(template) == {"SessionStart", "UserPromptSubmit", "PreToolUse"}
+    assert all("-m harness hook" in group["hooks"][0]["command"] for groups in template.values() for group in groups)
+    assert project.install(tmp_path) == [] and project.stale(tmp_path) == []
+
+
+@pytest.mark.spec("HAR-26")
+def test_report_quotes_the_result_file(fake_run, toy, monkeypatch):
+    assert flow.report(toy, "toy") == (
+        "Experiment: toy, data: real, run: confirmatory, verify (no rerun): pass\n"
+        "Verdict H1: supported (0.25 >= hypotheses.H1.min = 0.2, n=40)\n"
+        "Control chance (binomial): expected=0.1, hits=10, n=100, holds\n"
+        "Control oracle (min): value=1.0, holds\n"
+        "Control placebo (zero_mean): mean=0.0, se=0.1, holds\n"
+        "Inputs: 1 listed, 1 opened during the run; runs in the ledger: 1\n")
+    payload = {"verdicts": {"H1": {"arm": "refuted"}}, "controls": [{**CONTROLS[1], "value": 0.5}]}
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy, "pilot", payload)})
+    runner.run("toy", toy / "protocol/protocol.json", toy / "results")
+    assert flow.report(toy, "toy") == (
+        "Experiment: toy, data: real, run: pilot, verify (no rerun): fail: no binomial control; "
+        "no zero_mean control; control oracle\n"
+        "Verdict H1/arm: refuted (stated by the experiment, no evidence entry)\n"
+        "Control oracle (min): value=0.5, FAILS\n"
+        "Inputs: 1 listed, 1 opened during the run; runs in the ledger: 2\n"
+        "Not evidence: a pilot backs no claim\n")
+
+
+@pytest.mark.spec("HAR-8")
+def test_command_line_prints_status_report_and_hook_answers(fake_run, toy, monkeypatch, capsys):
+    assert runner.main(["status"]) == 0
+    assert capsys.readouterr().out == flow.status(toy)
+    assert runner.main(["report"]) == 0 and runner.main(["report", "toy"]) == 0
+    assert capsys.readouterr().out == flow.report(toy, "toy") * 2
+    event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "rm results/toy.json"}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
+    assert runner.main(["hook"]) == 0
+    assert _decision(capsys.readouterr().out) == "deny"
+
+
+@pytest.mark.spec("HAR-25")
+@pytest.mark.parametrize("prompt, skills", [
+    ("what if the detector is the problem? could we test that", ["brainstorm"]),
+    ("check the novelty against related work", ["survey"]),
+    ("write the hypotheses and the threat model", ["design"]),
+    ("implement the Kendall tau metric", ["write-code"]),
+    ("rerun e3 as a pilot", ["run-experiment"]),
+    ("is that verdict reproducible?", ["verify-results"]),
+    ("tighten the abstract", ["write-paper"]),
+    ("should we move the G1 threshold", ["research-vision"]),
+    ("design the experiment, then run it and report the results", ["design", "run-experiment", "verify-results"]),
+    ("thanks, commit that", []),
+])
+def test_router_names_the_skills_a_prompt_matches(toy, prompt, skills):
+    assert hooks.route(prompt) == skills
+    answer = hooks.respond({"hook_event_name": "UserPromptSubmit", "prompt": prompt}, toy)
+    assert all(f"`{skill}`" in answer for skill in skills) and bool(answer) is bool(skills)
+
+
+@pytest.mark.spec("HAR-27")
+def test_a_refuted_verdict_is_a_claim_and_the_paper_cannot_leave_one_out(toy, monkeypatch):
+    low = {"value": 0.1, "op": ">=", "threshold": ["hypotheses", "H1", "min"], "n": 40}
+    payload = {"verdicts": {"H1": {"a": "supported", "b": "refuted", "c": "not_tested"}}, "effect": 0.1,
+               "evidence": {"H1": {"a": EVIDENCE["H1"], "b": low, "c": {**low, "tested": False}}}, "controls": CONTROLS}
+    monkeypatch.setattr(runner, "registry", lambda: {"toy": _real(toy, payload=payload)})
+    protocol, results, claims = toy / "protocol/protocol.json", toy / "results", toy / "paper/claims.json"
+    runner.run("toy", protocol, results)
+
+    def claim(arm, expects, in_paper=True):
+        return {"id": arm.upper(), "text": "", "result": "toy", "verdict": ["H1", arm], "needs_data": "real",
+                "in_paper": in_paper, "expects": expects, "numbers": {f"effect{arm.upper()}": ["effect"]}}
+
+    claims.write_text(json.dumps([claim("a", "supported"), claim("b", "refuted", False)]))
+    checks, numbers = runner.assess(protocol, results, claims)
+    assert _failed(checks) == ["paper reports every verdict of toy"]
+    assert {label: detail for label, _, detail in checks}["paper reports every verdict of toy"] == "H1/b, H1/c"
+    assert numbers == {"effectA": 0.1, "effectB": 0.1}
+    claims.write_text(json.dumps([claim("a", "supported"), claim("b", "refuted"), claim("c", "not_tested")]))
+    checks, numbers = runner.assess(protocol, results, claims)
+    assert _failed(checks) == [] and set(numbers) == {"effectA", "effectB", "effectC"}
+    claims.write_text(json.dumps([claim("a", "supported"), claim("b", "supported"), claim("c", "pending")]))
+    assert _failed(runner.assess(protocol, results, claims)[0]) == [
+        "claim B: not in paper unless backed", "claim C: not in paper unless backed"]
+
+
+@pytest.mark.spec("HAR-28")
+def test_typed_numbers_are_protocol_values_or_declared(fake_run, toy):
+    protocol, results, claims = fake_run
+    runner.export(protocol, results, claims)
+    tex = ("We shift by \\num{0.5} spreads and by \\num{7} features. % 0.99 in a comment\n"
+           "HR is \\num{\\effectSize}, that is 0.83 or 61\\%, on 3 captures.\n"
+           "\\includegraphics[width=0.48\\textwidth]{f} \\vspace{-0.5em} Section 4.2 and v1.2.3; 100\\% of \\num{1}.\n")
+    (toy / "paper/main.tex").write_text(tex)
+    proto = json.loads(protocol.read_text())
+    assert runner.typed_number_problems(toy / "paper", proto) == [
+        f"main.tex: typed number {n} is neither a protocol value nor declared in typed.json"
+        for n in ("0.83", "4.2", "7", "61", "100")]
+    (toy / "paper/typed.json").write_text(json.dumps({"7": "features shifted, design", "4.2": "section number",
+                                                      "100": "definition"}))
+    assert _failed(runner.verify(protocol, results, claims, rerun=False)) == [
+        f"main.tex: typed number {n} is neither a protocol value nor declared in typed.json" for n in ("0.83", "61")]

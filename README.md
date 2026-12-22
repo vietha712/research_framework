@@ -10,6 +10,9 @@ holds its own vision, protocol, library, experiments, results and paper.
 | `harness/runner.py` | runs experiments, verifies stored results, exports paper numbers |
 | `harness/trace.py` | traces spec items to code and tests, checks design records and comment share |
 | `harness/project.py` | installs the managed files into a project and reports a project's problems |
+| `harness/observe.py` | records the files an experiment opens and refuses the ones it must not |
+| `harness/flow.py` | derives the stage of every experiment from the files; prints a result as it must be quoted |
+| `harness/hooks.py` | answers Claude Code hooks: status at session start, prompt-to-skill router, edit and shell guards |
 | `harness/vision.py` | checks the vision file: sections, question status and evidence, change-log class and timing |
 | `harness/templates/` | what `init` installs and keeps current: skills, working rules, permission rules, CI workflow |
 | `harness/seed/` | what `init` writes once and the project then owns: the `VISION.md` skeleton |
@@ -26,6 +29,8 @@ python -m harness check     # spec tracing, design gate, comment share, managed 
 python -m harness run       # writes results/<experiment>.json
 python -m harness verify    # every check on stored results and claims
 python -m harness paper     # writes paper/generated/numbers.tex
+python -m harness status    # stage of every experiment, next command, what blocks it
+python -m harness report    # each result as text to quote
 ```
 
 The project needs a `pyproject.toml` with

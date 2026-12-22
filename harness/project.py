@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from harness import runner, trace, vision
+from harness import mlsec, runner, trace, vision
 
 TEMPLATES = Path(__file__).parent / "templates"
 SEED = Path(__file__).parent / "seed"
@@ -26,8 +26,12 @@ def _rules(current: str) -> str:
 def _settings(current: str) -> str:
     merged = json.loads(current or "{}")
     permissions = merged.setdefault("permissions", {})
-    for kind, rules in json.loads((TEMPLATES / "dot-claude/settings.json").read_text())["permissions"].items():
+    template = json.loads((TEMPLATES / "dot-claude/settings.json").read_text())
+    for kind, rules in template["permissions"].items():
         permissions[kind] = permissions.get(kind, []) + [r for r in rules if r not in permissions.get(kind, [])]
+    hooks = merged.setdefault("hooks", {})
+    for event, groups in template["hooks"].items():
+        hooks[event] = hooks.get(event, []) + [g for g in groups if g not in hooks.get(event, [])]
     return json.dumps(merged, indent=2) + "\n"
 
 
@@ -75,4 +79,9 @@ def check(root: Path) -> list:
             share = trace.comment_share(text)
             if share > cfg["max_comment_share"]:
                 out.append(f"{path.relative_to(root)}: comment share {share:.2f} over {cfg['max_comment_share']}")
-    return out + stale(root) + (vision.problems(root, cfg["vision"]) if "vision" in cfg else [])
+    extra = vision.problems(root, cfg["vision"]) if "vision" in cfg else []
+    if "splits" in cfg:
+        extra += mlsec.split_problems(root, cfg["splits"])
+    if cfg.get("mlsec"):
+        extra += mlsec.pitfall_problems(root)
+    return out + stale(root) + extra

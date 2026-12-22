@@ -73,10 +73,20 @@ megabyte-scale results, and each adds a second place where state lives.
 What the harness does not guarantee, so nobody assumes it does:
 
 * A trace link shows that a test names an item, not that the test is adequate.
-* Deny rules cover the agent's edit tools. A shell command can still overwrite a result;
-  `verify` with the rerun is what catches that, so the rerun must stay affordable. Input
-  files an experiment lists in `INPUTS` are hashed into the manifest, which is what
-  `--no-rerun` rests on for real data; a file the module reads without listing is not covered.
+* Deny rules and the edit hook cover the agent's edit tools; the Bash hook is a pattern
+  match that a determined command gets past. What such a command still has to defeat is the
+  ledger line (HAR-23), the rerun (HAR-2) and the observed file access (HAR-20). All of
+  these live in files the same user can write: an agent that rewrites the result, the
+  ledger chain and the module together is caught only by review of the commit history, so
+  `results/` must be committed after every run.
+* Observed file access sees the Python process and its forked workers. A subprocess, a
+  worker started with `spawn`, or a C extension that opens files itself is not seen; a
+  real run whose inputs are read only that way is refused, not passed.
+* An evidence leaf proves that the stored value, compared with the protocol threshold,
+  gives the stored verdict. It does not prove the value was computed correctly; the
+  controls and the spec'd, hand-checked metrics are what speak to that.
+* The prompt router is a keyword match. It names skills; it cannot load them, and no hook
+  can. A request that matches no pattern gets no reminder.
 * The pilot or confirmatory label is declared by the experiment module. The harness
   refuses a pilot as evidence but cannot tell whether confirmatory data was looked at
   before; that is stated in the design record.
@@ -84,7 +94,8 @@ What the harness does not guarantee, so nobody assumes it does:
   a timing entry is true; the commit history of `results/` can.
 * CI runs `verify --no-rerun`: bit-exact reruns across machines are not established.
 * A result written from a dirty tree is recorded as such but still accepted.
-* Typed numbers in LaTeX are prevented by convention and review, not by a check.
+* The typed-number check (HAR-28) reads `\num{}`, bare decimals and percentages. A number
+  spelled in words, or an integer outside `\num{}`, is not seen.
 * Bibliography entries are not checked mechanically. [RefChecker](https://github.com/markrussinovich/refchecker)
   does this and fits the CI job once `refs.bib` exists.
 
@@ -113,3 +124,26 @@ change to the verifier makes stored results stale exactly as a change to project
 
 A new paper starts with `init`, then, in this order: `VISION.md`, `protocol/protocol.json`,
 the library spec, the library, the experiments, the claims. One paper per repository.
+
+## Added on 2026-12-22: proof at every step
+
+A probe on a throwaway project showed seven ways past the checks as they stood: a module
+returning a literal `supported` and a literal number was backed and exported as a macro; a
+module that returned what the result file already said defeated the rerun; a forged file
+with a matching hash passed `verify --no-rerun`, the check CI runs; an undeclared file
+decided a verdict while the declared input was never opened; a verdict contradicted the
+number beside it; a design record was rewritten after its result; a design of filler text
+passed the gate. Each of the first six is now a test that must fail the harness.
+
+| Mechanism | Taken from | Closes |
+|---|---|---|
+| The run is watched: undeclared reads, writes, unopened real inputs and any access to `results/` refuse it (HAR-20) | PEP 578 audit hooks; Luo et al. 2025 | data substitution; the replay module |
+| The harness derives each verdict from a stored value, a protocol threshold and `n`; a stated verdict backs no claim (HAR-22) | Registered Reports (decision rule fixed in advance); Anthropic harness design (no self-grading) | literal verdicts; a verdict that contradicts its number |
+| Append-only, chained run ledger; design hash in the manifest; a relabelled pilot fails (HAR-23) | Sacred run records; Hofman et al. 2023 | files not written by `run`; HARKing by editing the record; pilot promoted after the fact |
+| Three control kinds and the verdict vocabulary are checked, not asked for (HAR-21) | the `run-experiment` skill, which said it in prose | a result with no controls |
+| A claim may expect `refuted` or `not_tested`; a result in the paper must have every verdict claimed there (HAR-27) | Registered Reports; Arp et al. P7, P8 | dropping the arm that failed |
+| Typed numbers must be protocol values or declared (HAR-28) | showyourwork | a measured number typed by hand |
+| Stage derived from files (`status`), quoted report (`report`) (HAR-24, HAR-26) | Snakemake (next job from existing outputs) | the flow and the numbers in a reply depending on memory |
+| Hooks: session starts from `status`, prompts are routed to skills, edits that skip a stage or touch guarded files are denied (HAR-25) | Claude Code hooks; METR 2025 | skills loaded by judgement; rules that were prose |
+
+The skills were cut to what no program checks; what a program checks is said once, in the spec.

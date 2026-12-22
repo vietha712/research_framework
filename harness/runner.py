@@ -6,19 +6,31 @@ import hashlib
 import importlib
 import json
 import math
+import operator
 import pkgutil
+import re
 import subprocess
 import sys
 import tomllib
 from importlib import metadata
 from pathlib import Path
 
-from harness import project
+from harness import mlsec, observe, project
 
 DECIMALS = 6
 RUN_KINDS = ("pilot", "confirmatory")
 MAX_COMMENT_SHARE = 0.30
 NUMBERS = "generated/numbers.tex"
+DATA_KINDS = ("synthetic", "real")
+VERDICTS = ("supported", "refuted", "not_tested")
+CONTROL_KINDS = ("binomial", "min", "zero_mean")
+OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+LEDGER = "ledger.jsonl"
+TYPED = "typed.json"
+NUMBER = re.compile(r"\\num\{\s*(-?\d+(?:\.\d+)?)\s*\}"
+                    r"|(?<![\w.\\{/-])(\d+\.\d+)(?![\w}.]|\\[a-z])|(\d+(?:\.\d+)?)\s*\\%")
+LEDGER_KEYS = ("experiment", "data_kind", "run_kind", "payload_sha256", "protocol_sha256", "code_sha256",
+               "design_sha256")
 
 
 def _sha(data: bytes) -> str:
@@ -95,21 +107,111 @@ def _git(*args) -> str:
     return subprocess.run(["git", *args], cwd=project_root(), capture_output=True, text=True).stdout.strip()
 
 
+def _design_sha(root: Path, name: str) -> str:
+    record = root / "design" / f"{name}.md"
+    return _sha(record.read_bytes()) if record.exists() else ""
+
+
+def _ledger(results: Path) -> list:
+    path = results / LEDGER
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def runs(results: Path, name: str) -> list:
+    """The ledger lines of experiment `name`, oldest first."""
+    return [entry for entry in map(json.loads, _ledger(results)) if entry["experiment"] == name]
+
+
+def ledger_problems(results: Path) -> list:
+    """Every ledger line that does not carry the hash of the line before it."""
+    lines = _ledger(results)
+    return [f"ledger line {i + 1}: does not follow the line before it" for i, line in enumerate(lines)
+            if json.loads(line).get("previous") != (_sha(lines[i - 1].encode()) if i else "")]
+
+
+def _execute(name: str, module, proto: dict, root: Path, results: Path) -> tuple:
+    """The cleaned payload of one execution and the listed inputs it opened; raises on a breach of HAR-17 or HAR-20."""
+    cfg = config(root)
+    listed = list(getattr(module, "INPUTS", ()))
+    declared = {observe.relative(root, path): path for path in listed}
+    splits = root / cfg["splits"] if cfg.get("splits") else None
+    blocked = mlsec.test_items(splits) if splits and splits.is_file() and module.RUN_KIND == "pilot" else set()
+    for item in blocked:
+        if observe.relative(root, item) in declared:
+            raise PermissionError(f"{name}: pilot INPUTS cannot include test item {item}")
+    if module.DATA_KIND == "real" and not listed:
+        raise PermissionError(f"{name}: real data needs INPUTS")
+    with observe.watch(root, (results, root / "paper/generated")) as seen, mlsec.pilot_guard(root, blocked):
+        payload = _clean(module.run(proto))
+    allowed = set(declared) | {"protocol/protocol.json", cfg.get("splits")}
+    inside = {kind: sorted(p for p in seen[kind] if not p.startswith("..")) for kind in seen}
+    if set(inside["reads"]) - allowed:
+        raise PermissionError(f"{name}: read files that are not in INPUTS: {sorted(set(inside['reads']) - allowed)}")
+    if inside["writes"]:
+        raise PermissionError(f"{name}: wrote files inside the project: {inside['writes']}")
+    opened = sorted(path for key, path in declared.items() if key in seen["reads"])
+    if module.DATA_KIND == "real" and not opened:
+        raise PermissionError(f"{name}: real data, but none of its INPUTS was opened")
+    return payload, opened
+
+
 def run(name: str, protocol: Path, results: Path) -> Path:
     module, root = registry()[name], project_root()
     if module.RUN_KIND not in RUN_KINDS:
         raise ValueError(f"{name}: RUN_KIND must be one of {RUN_KINDS}")
+    if module.DATA_KIND not in DATA_KINDS:
+        raise ValueError(f"{name}: DATA_KIND must be one of {DATA_KINDS}")
+    splits = root / config(root)["splits"] if config(root).get("splits") else None
     inputs = {str(path): _sha((root / path).read_bytes()) for path in getattr(module, "INPUTS", ())}
-    payload = _clean(module.run(json.loads(protocol.read_text())))
-    doc = {"manifest": {"experiment": name, "data_kind": module.DATA_KIND, "run_kind": module.RUN_KIND,
-                        "inputs": inputs,
-                        "protocol_sha256": _sha(protocol.read_bytes()), "code_sha256": code_sha(),
-                        "environment_sha256": environment_sha(), "payload_sha256": _payload_sha(payload),
-                        "git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain"))},
-           "payload": payload}
+    payload, opened = _execute(name, module, json.loads(protocol.read_text()), root, results)
+    manifest = {"experiment": name, "data_kind": module.DATA_KIND, "run_kind": module.RUN_KIND,
+                "inputs": inputs, "inputs_read": opened, "design_sha256": _design_sha(root, name),
+                "protocol_sha256": _sha(protocol.read_bytes()), "code_sha256": code_sha(),
+                "environment_sha256": environment_sha(), "payload_sha256": _payload_sha(payload),
+                "git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain"))}
+    if splits and splits.is_file():
+        manifest["splits_sha256"] = _sha(splits.read_bytes())
     results.mkdir(exist_ok=True)
+    lines = _ledger(results)
+    entry = {**{key: manifest[key] for key in LEDGER_KEYS}, "previous": _sha(lines[-1].encode()) if lines else ""}
+    with (results / LEDGER).open("a") as ledger:
+        ledger.write(json.dumps(entry, sort_keys=True) + "\n")
     out = results / f"{name}.json"
-    out.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+    out.write_text(json.dumps({"manifest": manifest, "payload": payload}, indent=1, sort_keys=True) + "\n")
+    return out
+
+
+def _leaves(tree, path=()):
+    """(path, leaf) for every leaf of a verdict or evidence tree; an evidence leaf is the dict that holds `op`."""
+    if isinstance(tree, dict) and "op" not in tree:
+        for key, value in tree.items():
+            yield from _leaves(value, (*path, key))
+    else:
+        yield path, tree
+
+
+def derive(leaf: dict, proto: dict) -> str:
+    """The verdict that follows from an evidence leaf and the protocol threshold it names."""
+    threshold = _lookup(proto, leaf.get("threshold", ()))
+    if leaf.get("op") not in OPS:
+        raise ValueError(f"operator {leaf.get('op')!r} is not one of {', '.join(OPS)}")
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+        raise ValueError(f"protocol has no number at {'.'.join(map(str, leaf.get('threshold', ())))}")
+    if isinstance(leaf.get("n"), bool) or not isinstance(leaf.get("n"), int) or leaf["n"] < 1:
+        raise ValueError("evidence needs n, the number of units behind the value")
+    if leaf.get("tested") is False or leaf.get("value") is None:
+        return "not_tested"
+    return "supported" if OPS[leaf["op"]](leaf["value"], threshold) else "refuted"
+
+
+def shape_problems(manifest: dict, payload: dict) -> list:
+    """What a payload lacks to be judged: known verdict values, the three control kinds, inputs for real data."""
+    out = [f"verdict {'/'.join(path)} is {leaf!r}, not one of {', '.join(VERDICTS)}"
+           for path, leaf in _leaves(payload.get("verdicts", {})) if leaf not in VERDICTS]
+    kinds = {c.get("kind") for c in payload.get("controls", ())}
+    out += [f"no {kind} control" for kind in CONTROL_KINDS if kind not in kinds]
+    if manifest.get("data_kind") == "real" and not manifest.get("inputs"):
+        out.append("real data without inputs")
     return out
 
 
@@ -136,48 +238,112 @@ def _lookup(tree, path):
     return tree
 
 
+def _result_checks(name: str, doc: dict, proto: dict, results: Path, current: dict) -> list:
+    man, payload = doc["manifest"], doc["payload"]
+    history = runs(results, name)
+    checks = [("payload untouched", man["payload_sha256"] == _payload_sha(payload), ""),
+              ("written by run (last ledger line)",
+               bool(history) and history[-1]["payload_sha256"] == man["payload_sha256"], ""),
+              ("protocol unchanged since run", man["protocol_sha256"] == current["protocol"], ""),
+              ("code unchanged since run", man["code_sha256"] == current["code"], ""),
+              ("environment unchanged since run", man.get("environment_sha256") == current["environment"], ""),
+              ("design unchanged since run", man.get("design_sha256") == _design_sha(current["root"], name), ""),
+              ("inputs unchanged since run", _inputs_ok(man.get("inputs")), "")]
+    if current["splits"] is not None:
+        checks.append(("splits unchanged since run", man.get("splits_sha256") == current["splits"], ""))
+    if man.get("run_kind") == "confirmatory":
+        relabelled = any(r["payload_sha256"] == man["payload_sha256"] and r["run_kind"] == "pilot" for r in history)
+        checks.append(("not a relabelled pilot", not relabelled, ""))
+    checks.append(("verdicts are protocol hypotheses or gates", set(payload["verdicts"]) <= current["allowed"], ""))
+    checks += [(problem, False, "") for problem in shape_problems(man, payload)]
+    for path, leaf in _leaves(payload.get("evidence", {})):
+        try:
+            ok, detail = derive(leaf, proto) == _lookup(payload["verdicts"], path), ""
+        except ValueError as problem:
+            ok, detail = False, str(problem)
+        checks.append((f"verdict {'/'.join(path)} follows from its evidence", ok, detail))
+    checks += [(f"control {c['name']}", _control_ok(c, proto["controls"]), "") for c in payload.get("controls", [])]
+    if current["mlsec"]:
+        checks += [(f"mlsec {problem}", False, "") for problem in mlsec.result_problems(man, payload)]
+    return checks
+
+
+def _rerun_check(name: str, module, proto: dict, root: Path, results: Path, payload: dict) -> tuple:
+    try:
+        return "rerun reproduces payload", _execute(name, module, proto, root, results)[0] == payload, ""
+    except Exception as problem:  # noqa: BLE001
+        return "rerun reproduces payload", False, str(problem)
+
+
 def assess(protocol: Path, results: Path, claims: Path, rerun: bool = True) -> tuple:
     """Return (checks, numbers): checks are (label, passed, detail); numbers are those of backed claims."""
     proto_bytes = protocol.read_bytes()
     proto = json.loads(proto_bytes)
+    root = project_root()
+    cfg = config(root)
+    splits = root / cfg["splits"] if cfg.get("splits") else None
+    current = {"root": root, "protocol": _sha(proto_bytes), "code": code_sha(), "environment": environment_sha(),
+               "splits": _sha(splits.read_bytes()) if splits and splits.is_file() else None,
+               "allowed": set(proto["hypotheses"]) | set(proto["gates"]), "mlsec": cfg.get("mlsec")}
     experiments = registry()
-    allowed = set(proto["hypotheses"]) | set(proto["gates"])
     checks, docs, numbers = [], {}, {}
     frozen = protocol.with_name("FROZEN.sha256")
     if frozen.exists():
-        checks.append(("protocol matches frozen hash", frozen.read_text().split()[0] == _sha(proto_bytes), ""))
+        checks.append(("protocol matches frozen hash", frozen.read_text().split()[0] == current["protocol"], ""))
+    chain = ledger_problems(results)
+    checks += [(problem, False, "") for problem in chain]
     for path in sorted(results.glob("*.json")):
         name = path.stem
         if name not in experiments:
             checks.append((f"{name}: produced by a registered experiment", False, "unknown file"))
             continue
-        doc = json.loads(path.read_text())
-        man, payload = doc["manifest"], doc["payload"]
-        docs[name] = doc
-        checks.append((f"{name}: payload untouched", man["payload_sha256"] == _payload_sha(payload), ""))
-        checks.append((f"{name}: protocol unchanged since run", man["protocol_sha256"] == _sha(proto_bytes), ""))
-        checks.append((f"{name}: code unchanged since run", man["code_sha256"] == code_sha(), ""))
-        checks.append((f"{name}: environment unchanged since run",
-                       man.get("environment_sha256") == environment_sha(), ""))
-        checks.append((f"{name}: inputs unchanged since run", _inputs_ok(man.get("inputs")), ""))
+        docs[name] = json.loads(path.read_text())
+        found = _result_checks(name, docs[name], proto, results, current)
         if rerun:
-            checks.append((f"{name}: rerun reproduces payload", _clean(experiments[name].run(proto)) == payload, ""))
-        checks.append((f"{name}: verdicts are protocol hypotheses or gates", set(payload["verdicts"]) <= allowed, ""))
-        for c in payload.get("controls", []):
-            checks.append((f"{name}: control {c['name']}", _control_ok(c, proto["controls"]), ""))
-    fresh = {n for n in docs if all(ok for label, ok, _ in checks if label.startswith(n + ":"))}
+            found.append(_rerun_check(name, experiments[name], proto, root, results, docs[name]["payload"]))
+        checks += [(f"{name}: {label}", ok, detail) for label, ok, detail in found]
+    fresh = {n for n in docs if not chain and all(ok for label, ok, _ in checks if label.startswith(n + ":"))}
     for claim in json.loads(claims.read_text()):
         doc = docs.get(claim["result"])
         verdict = _lookup(doc["payload"]["verdicts"], claim["verdict"]) if doc else None
+        evidence = _lookup(doc["payload"].get("evidence", {}), claim["verdict"]) if doc else None
+        derived = isinstance(evidence, dict) and "op" in evidence
         man = doc["manifest"] if doc else {}
-        backed = (claim["result"] in fresh and verdict == "supported"
+        expects = claim.get("expects", "supported")
+        backed = (claim["result"] in fresh and verdict == expects and expects in VERDICTS and derived
                   and man["data_kind"] == claim["needs_data"] and man.get("run_kind") == "confirmatory")
-        detail = "backed" if backed else (f"unbacked (verdict={verdict}, data={man.get('data_kind')}, "
-                                          f"run={man.get('run_kind')})")
+        detail = "backed" if backed else (f"unbacked (verdict={verdict}, evidence={'yes' if derived else 'no'}, "
+                                          f"data={man.get('data_kind')}, run={man.get('run_kind')})")
         checks.append((f"claim {claim['id']}: not in paper unless backed", backed or not claim["in_paper"], detail))
         if backed:
             numbers.update({macro: _lookup(doc["payload"], path) for macro, path in claim.get("numbers", {}).items()})
+    reported = [c for c in json.loads(claims.read_text()) if c["in_paper"]]
+    for name in sorted({c["result"] for c in reported} & set(docs)):
+        named = {tuple(c["verdict"]) for c in reported if c["result"] == name}
+        left = ["/".join(path) for path, _ in _leaves(docs[name]["payload"]["verdicts"]) if path not in named]
+        checks.append((f"paper reports every verdict of {name}", not left, ", ".join(left)))
     return checks, numbers
+
+
+def _numbers(tree) -> set:
+    if isinstance(tree, dict):
+        tree = list(tree.values())
+    if isinstance(tree, list):
+        return set().union(*map(_numbers, tree))
+    return {float(tree)} if isinstance(tree, (int, float)) and not isinstance(tree, bool) else set()
+
+
+def typed_number_problems(paper: Path, proto: dict) -> list:
+    """Numbers typed into the LaTeX sources that are neither protocol values nor declared in `typed.json`."""
+    declared = json.loads((paper / TYPED).read_text()) if (paper / TYPED).exists() else {}
+    allowed = _numbers(proto) | {float(key) for key in declared}
+    out = []
+    for path in sorted(paper.glob("*.tex")):
+        text = re.sub(r"(?<!\\)%.*", "", path.read_text())
+        found = {next(g for g in groups if g) for groups in NUMBER.findall(text)}
+        out += [f"{path.name}: typed number {n} is neither a protocol value nor declared in {TYPED}"
+                for n in sorted(found, key=float) if float(n) not in allowed]
+    return out
 
 
 def render_numbers(numbers: dict) -> str:
@@ -196,7 +362,8 @@ def verify(protocol: Path, results: Path, claims: Path, rerun: bool = True) -> l
     checks, numbers = assess(protocol, results, claims, rerun)
     target = claims.parent / NUMBERS
     stored = target.read_text() if target.exists() else render_numbers({})
-    return checks + [("paper numbers match backed claims", stored == render_numbers(numbers), "")]
+    typed = [(problem, False, "") for problem in typed_number_problems(claims.parent, json.loads(protocol.read_text()))]
+    return checks + [("paper numbers match backed claims", stored == render_numbers(numbers), ""), *typed]
 
 
 def export(protocol: Path, results: Path, claims: Path) -> Path:
@@ -208,8 +375,9 @@ def export(protocol: Path, results: Path, claims: Path) -> Path:
 
 
 def main(argv=None, root: Path | None = None) -> int:
+    from harness import flow, hooks
     ap = argparse.ArgumentParser(prog="python -m harness")
-    ap.add_argument("command", choices=["init", "check", "run", "verify", "paper"])
+    ap.add_argument("command", choices=["init", "check", "run", "verify", "paper", "status", "report", "hook"])
     ap.add_argument("name", nargs="?")
     ap.add_argument("--no-rerun", action="store_true")
     args = ap.parse_args(argv)
@@ -223,6 +391,16 @@ def main(argv=None, root: Path | None = None) -> int:
         print("\n".join(problems) if problems else "no problems")
         return 1 if problems else 0
     protocol, results, claims = root / "protocol/protocol.json", root / "results", root / "paper/claims.json"
+    if args.command == "hook":
+        print(hooks.respond(json.load(sys.stdin), root), end="")
+        return 0
+    if args.command == "status":
+        print(flow.status(root), end="")
+        return 0
+    if args.command == "report":
+        names = [args.name] if args.name else sorted(p.stem for p in results.glob("*.json"))
+        print("\n".join(flow.report(root, name) for name in names), end="")
+        return 0
     if args.command == "run":
         if args.name and args.name not in registry():
             ap.error(f"unknown experiment {args.name!r}; choose from {sorted(registry())}")

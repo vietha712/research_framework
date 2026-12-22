@@ -5,42 +5,18 @@ description: Stage 1 of the research flow. Generate and stress-test research ide
 
 # Brainstorm
 
-The aim is a short list of ideas that survive attack, not a long list. Nothing is written
-to the repository and no code is written in this stage.
+A short list of ideas that survive attack. Nothing is written to the repository.
 
-## Steps
-
-1. **Frame.** State the trigger in one sentence: a gap, a surprising result, a new dataset,
-   a reviewer objection. Read `VISION.md` so the ideas are placed relative to the current
-   thesis and scope.
-2. **Diverge.** Give five to eight candidates that differ in kind, not in wording: a new
-   question, a mechanism, a negative result, a measurement nobody made, a baseline nobody
-   ran, a replication on new data. Include at least one that would be embarrassing for
+1. **Frame** the trigger in one sentence and read `VISION.md`.
+2. **Diverge**: five to eight candidates that differ in kind, one of them embarrassing for
    the current thesis if true.
-3. **Attack each one** with the same eight questions:
+3. **Attack** each: what is claimed, in plain words; how it is done today; what is new;
+   who acts differently if it is true; **what result would show it false**; what data and
+   compute it needs and whether we have them; the smallest experiment that could kill it;
+   the first objection of a hostile reviewer. No answer to the bold one: not a research idea.
+4. **Converge**: rank by value if true × chance of surviving ÷ time to the killing
+   experiment. Recommend one or two; say which to drop.
+5. **Hand over** to `/survey` what each survivor assumes about prior work.
 
-   | | Question |
-   |---|---|
-   | 1 | What exactly is claimed, in one sentence without jargon? |
-   | 2 | How is it done today, and by whom (closest work, if known)? |
-   | 3 | What is new, and why would it work? |
-   | 4 | Who changes what they do if it is true? |
-   | 5 | What result would show it is false? |
-   | 6 | What data, ground truth and compute does it need, and do we have them (the project rules in `CLAUDE.md` say where missing inputs are listed)? |
-   | 7 | What is the smallest experiment that could kill it, and how long would it take? |
-   | 8 | What would a hostile reviewer say first? |
-
-   An idea with no answer to 5 is not a research idea yet. Say so.
-4. **Converge.** Rank by (value if true) × (chance it survives) ÷ (time to the killing
-   experiment). Recommend one or two and say plainly which ones to drop and why.
-5. **Hand over.** For each survivor list what is assumed but unchecked about prior work.
-   That list is the input to `/survey`.
-
-## Rules
-
-* Label every statement about the literature made here as unverified. Verification is
-  the next stage, and an idea that rests on "nobody has done this" is not accepted until
-  `/survey` has looked.
-* An idea outside the scope in `VISION.md` is allowed here but is marked as a change of
-  direction, which the author decides (`research-vision`).
-* Do not soften the attack to be agreeable. The cheapest time to lose an idea is now.
+Every statement about the literature here is unverified and labelled so. An idea outside
+the scope of `VISION.md` is a change of direction for the author (`research-vision`).

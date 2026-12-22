@@ -8,8 +8,8 @@ broken link.
 ## HAR-1 Result files
 A result file is written only by `run`. It holds the experiment's payload, with floats
 rounded to six decimals, and a manifest: experiment name, data kind, run kind and input
-hashes (HAR-15), the SHA-256 of the
-payload, of the protocol file, of the project's code directories (`code` in HAR-12) and of
+hashes (HAR-15), the inputs that were opened (HAR-20), the SHA-256 of the design record
+(HAR-23), of the payload, of the protocol file, of the project's code directories (`code` in HAR-12) and of
 the environment (Python minor version, the installed version of each requirement pinned
 with `==` in the project's `requirements.txt`, and the source of the harness itself), the
 git commit and whether the tree was dirty. Experiments are the modules of the project's
@@ -50,7 +50,8 @@ Source: VISION.md, "What counts as evidence" 2; OSF registration (analysis fixed
 Code: `harness.runner.assess`
 
 ## HAR-6 Claims
-A claim is backed when its result passes every check above, its verdict is `supported`,
+A claim is backed when its result passes every check above, its verdict is the one the
+claim expects (HAR-27) and follows from an evidence leaf (HAR-22),
 the result's data kind is the one the claim needs and its run kind is `confirmatory`. `verify` fails when a claim marked
 `in_paper` is not backed.
 
@@ -70,8 +71,10 @@ Code: `harness.runner.render_numbers`, `harness.runner.export`, `harness.runner.
 ## HAR-8 Command line
 `python -m harness run [name]` writes results, `verify [--no-rerun]` prints every check
 and exits non-zero if any fails, `paper` writes the macro file, `init` installs the managed
-files (HAR-13) into the current directory, and `check` prints every problem of HAR-14 and
-exits non-zero if there is one. All but `init` act on the project root of HAR-12.
+files (HAR-13) into the current directory, `check` prints every problem of HAR-14 and
+exits non-zero if there is one, `status` prints the stage of every experiment (HAR-24),
+`report [name]` prints the report of one result or of all (HAR-26), and `hook` answers
+the hook event on standard input (HAR-25). All but `init` act on the project root of HAR-12.
 
 Source: CLAUDE.md, working rules
 Code: `harness.runner.main`
@@ -107,9 +110,10 @@ The harness is installed once and serves any project. A project is a directory w
 above the working directory and fails when there is none. `config` returns that table:
 `code` (directories whose Python files are hashed into a result's manifest and held to the
 comment limit), `spec` (packages whose public symbols need spec items) and
-`max_comment_share` (0.30 when absent) and, optionally, `vision`, the path of the vision
-file that HAR-16 checks. The harness holds no project name, metric or
-hypothesis.
+`max_comment_share` (0.30 when absent) and, optionally, `vision` (the path of the vision
+file that HAR-16 checks), `splits` (the path of the dataset split file that HAR-17 checks)
+and `mlsec` (boolean enabling the Arp et al. checks of HAR-18 and HAR-19). The harness
+holds no project name, metric or hypothesis.
 
 Source: docs/design.md, "Reuse for the next paper" (the harness becomes its own package when a second paper uses it)
 Code: `harness.runner.project_root`, `harness.runner.config`
@@ -133,8 +137,10 @@ Code: `harness.project.install`, `harness.project.stale`
 `check` returns the problems of a project: every broken trace link (HAR-9) for the `spec`
 packages, every incomplete design record (HAR-11) against the hypotheses and gates of
 `protocol/protocol.json`, every code file over the comment limit (HAR-10), every stale
-managed file (HAR-13) and, when `[tool.harness]` names a `vision` file, every problem of
-that file (HAR-16).
+managed file (HAR-13), when `[tool.harness]` names a `vision` file, every problem of
+that file (HAR-16), when `[tool.harness]` names a `splits` file, every split problem
+(HAR-17), and when `[tool.harness]` sets `mlsec = true`, every pitfall-audit problem in
+`design/` (HAR-19).
 
 Source: CLAUDE.md working rules (spec tracing, design gate and comment share fail the build)
 Code: `harness.project.check`
@@ -163,7 +169,8 @@ stands, and how the statement changed. `vision.problems` reports:
 * in the Research questions table (columns `id`, `status` and `evidence` among others): a
   repeated id; a status outside `open`, `supported`, `refuted`, `not tested`, `dropped`,
   `superseded by <id>`; a `supported` or `refuted` row whose evidence is not an existing
-  result file with data kind `real` and run kind `confirmatory`;
+  result file with data kind `real` and run kind `confirmatory`, or whose result file holds
+  no verdict equal to the status for a hypothesis named in the row's `hypothesis` cell;
 * in the Change log table (columns `date`, `class`, `timing` and `trigger` among others): a
   date that is not `YYYY-MM-DD`; a class outside `status` (a result or a pre-written branch
   sets a status), `amendment` (the plan changes before the results it affects exist),
@@ -173,3 +180,188 @@ stands, and how the statement changed. `vision.problems` reports:
 
 Source: Heilmeier Catechism (objective without jargon, limits of current practice, exams); Cochrane living systematic review guidance (pre-specified update decisions, visible status of pending evidence); Willroth & Atherton 2024 (deviation table with timing relative to results); Nygard 2011 (dated records, superseded entries kept); reports/Research design best practices.md in the first project
 Code: `harness.vision.problems`
+
+## HAR-17 Split isolation and pilot firewall
+When `[tool.harness]` names a `splits` file (JSON with top-level `train`, `val`, `test`
+lists or a `folds` list of such dicts, plus optional `timestamps` mapping each item to a
+sortable timestamp), `split_problems` reports: a missing file; missing `train`, `val` or
+`test` roles; any overlap between roles within a fold; and, when `timestamps` is present,
+any `test` item earlier than a `train` or `val` item. `runner.run` hashes the splits file
+into the manifest as `splits_sha256` and `assess` fails when it changes. During a `pilot`
+run, `pilot_guard` blocks both `INPUTS` entries and runtime file opens (`sys.addaudithook`)
+that match any `test` item, raising `PermissionError` so pilot code cannot snoop on test
+data.
+
+Source: Arp et al., USENIX Security 2022, "Dos and Don'ts of Machine Learning in Computer Security" (P3 Data Snooping: test, temporal and selective; P5 Biased Parameter Selection)
+Code: `harness.mlsec.split_problems`, `harness.mlsec.test_items`, `harness.mlsec.pilot_guard`
+
+## HAR-18 Confirmatory ML-security evidence checks
+When `[tool.harness]` sets `mlsec = true`, `result_problems` checks every `real`,
+`confirmatory` result during `assess` and fails when any of the following is missing or
+invalid: `splits_sha256` in the manifest; `calibration_split` in the payload equal to
+`val` or `train_val` (never `test`); `dataset_sources` (non-empty list); `exclusions`
+dict with `total >= 0`, `excluded >= 0`, and non-empty `reasons` whenever `excluded > 0`;
+at least one `zero_mean` (placebo) and one `min` (oracle) entry in `controls`;
+`simple_baseline` (non-empty string); `base_rate` dict with `n_units > 0` and at least
+one of `prevalence` (in `(0, 1]`) or `false_alarm_rate` (in `(0, 1)`); at least one
+imbalance-aware measure among `chance_level`, `pr_auc`, `mcc`, `tpr_at_fpr`; `validity`
+dict with `passed == True`; and non-empty `threat_model`.
+
+Source: Arp et al., USENIX Security 2022 (P1 Sampling Bias, P2 Label Inaccuracy, P3/P5 Calibration Isolation, P4 Spurious Correlations, P6 Inappropriate Baseline, P7/P8 Imbalance-Aware Measures and Base Rate, P9/P10 Problem-Space Validity and Threat Model)
+Code: `harness.mlsec.result_problems`
+
+## HAR-19 Design pitfall audit
+When `[tool.harness]` sets `mlsec = true`, `pitfall_problems` checks every experiment
+module in `experiments/` and reports if its `design/<module>.md` is missing a `## Pitfalls`
+section or omits any of the ten pitfall tags `P1` through `P10` with a non-empty note.
+
+Source: Arp et al., USENIX Security 2022 (§2, P1–P10 checklist before evaluation)
+Code: `harness.mlsec.pitfall_problems`
+
+## HAR-20 Observed file access
+`watch` records, while its block runs, every file the process opens for reading and for
+writing, in forked worker processes too, as paths written from the project root (`relative`,
+which resolves links so that two spellings of one file compare equal). Python source,
+compiled modules and anything under `.venv`, `.git` or `__pycache__` are left out. Opening
+a file under one of the `forbidden` directories raises `PermissionError`.
+
+`run` executes an experiment inside `watch` with `results/` and `paper/generated/`
+forbidden, so a module cannot return what a result file already says, and refuses to
+write a result when the experiment
+
+* read a file inside the project root that is not in `INPUTS`;
+* wrote a file inside the project root;
+* states `DATA_KIND = "real"` and lists no `INPUTS`, or opened none of the ones it lists.
+
+`DATA_KIND` is `synthetic` or `real`; `run` refuses any other value. The manifest records
+`inputs_read`, the listed inputs that were opened. The rerun of HAR-2 executes under the
+same rules, and a rerun that raises fails its check instead of stopping `verify`.
+
+Source: Luo et al. 2025 (agents substitute subsampled or synthetic data silently); docs/design.md, "Limits" (a file the module reads without listing was not covered); PEP 578 audit hooks
+Code: `harness.observe.watch`, `harness.observe.relative`, `harness.runner.run`, `harness.runner.assess`
+
+## HAR-21 Shape of a payload
+`assess` fails a result when
+
+* a leaf of `verdicts` is not `supported`, `refuted` or `not_tested`;
+* `controls` lacks one of the three kinds `binomial` (chance), `min` (oracle) and
+  `zero_mean` (placebo);
+* its data kind is `real` and its manifest lists no inputs.
+
+Source: VISION.md, "What counts as evidence" 2 and 4; the `run-experiment` skill stated all three as prose
+Code: `harness.runner.shape_problems`
+
+## HAR-22 A verdict follows from its evidence
+A payload may carry `evidence`, a tree shaped like `verdicts`. A leaf is
+`{"value": number or null, "op": "<" | "<=" | ">" | ">=", "threshold": path into the protocol}`
+with `"n"`, the number of units behind the value (a positive integer), and optionally
+`"tested": false`. `derive` returns `not_tested` when `tested` is false or
+the value is null, otherwise `supported` when `value op threshold` holds for the number
+the protocol holds at that path, otherwise `refuted`. `assess` fails a result when an
+evidence leaf names a path that is not a number in the protocol, uses another operator, lacks `n`, or
+derives a verdict other than the one stored at the same place in `verdicts`. A claim is
+backed (HAR-6) only when its verdict has an evidence leaf, so the comparison that decides
+a paper claim is made by the harness from a stored number and a threshold fixed in advance,
+not stated by the experiment.
+
+Source: VISION.md, "What counts as evidence" 2 ("as computed by code from the protocol"); Anthropic, harness design (self-review skews positive); probe of 2026-12-22: a module returning a literal `supported` was backed and exported
+Code: `harness.runner.derive`, `harness.runner.assess`
+
+## HAR-23 Run ledger and design binding
+`run` records the SHA-256 of `design/<experiment>.md` in the manifest as `design_sha256`
+and appends one line to `results/ledger.jsonl`: experiment, data kind, run kind, the
+payload, protocol, code and design hashes, and `previous`, the SHA-256 of the line before
+it (empty for the first). `ledger_problems` reports a line whose `previous` does not match.
+`assess` fails a result when
+
+* the design record differs from the one hashed at the run;
+* the last ledger line of the experiment does not carry the result's payload hash, which
+  is what a result file written by anything but `run` lacks;
+* it is confirmatory and an earlier ledger line of the experiment has the same payload
+  hash with run kind `pilot`: a pilot relabelled after its result was seen.
+
+`runs` returns the ledger lines of one experiment, so that the number of confirmatory runs
+and of distinct outcomes is a fact that can be printed.
+
+Source: Hofman et al. 2023 (one confirmatory run); Registered Reports (the plan is fixed before the data); Willroth & Atherton 2024 (deviations visible); Sacred's run database, reduced to an append-only file
+Code: `harness.runner.ledger_problems`, `harness.runner.runs`, `harness.runner.run`, `harness.runner.assess`
+
+## HAR-24 Stage of each experiment
+`stages` returns, for every name that has a design record, an experiment module or a
+result file, the stages it has proof for, in the order `design` (the record is complete,
+HAR-11 and, with `mlsec`, HAR-19), `code` (the module exists), `run` (the result file
+exists), `verify` (every check of `assess` on that result passes, without the rerun) and
+`claim` (a claim on it is backed), together with `next`, the command of the first stage
+without proof (`/design`, `/write-code`, `/run-experiment`, `/verify-results`,
+`/write-paper`, or `-` when all hold), and `blocked`, the failing checks of that stage. A
+later stage counts only when every earlier one holds. `design_gate` returns what the design record of one experiment still lacks, whether or
+not its module exists yet. `status` renders this as text, after
+the rows of the vision's Gates table whose date has passed and the next one to come, when
+the project has a `VISION.md` with such a table.
+
+Source: CLAUDE.md working rules, "Flow" (a stage starts only when the one before it has produced its output); Snakemake (the next job is derived from which outputs exist)
+Code: `harness.flow.stages`, `harness.flow.status`, `harness.flow.design_gate`
+
+## HAR-25 Hooks
+`respond` answers one Claude Code hook event, given as the event's JSON, with the text to
+print:
+
+* `SessionStart`: the text of `status`, so every session, and every context compaction,
+  begins from where the project stands.
+* `UserPromptSubmit`: `route` matches the prompt against one pattern per skill, case
+  ignored, and returns the skills that match in the order of the flow; the answer names
+  them as the skills to load before any other tool call, and is empty when none matches.
+* `PreToolUse` for a file-editing tool: a `deny` decision when the file is under
+  `results/` or `paper/generated/` or is `protocol/FROZEN.sha256`, and when it is an
+  experiment module whose design record is incomplete (the reason lists what is missing
+  and names `/design`). Otherwise, the first time in a session that a file governed by a
+  skill is edited, `additionalContext` naming the skill to load: `experiments/` is
+  `run-experiment`, the `spec` packages, `spec/` and `tests/` are `write-code`, `paper/` is
+  `write-paper`, `design/` is `design`, `research_notes/` is `survey`, `VISION.md` and
+  `protocol/` are `research-vision`.
+* `PreToolUse` for `Bash`: a `deny` decision when the command names one of the three
+  guarded locations together with a redirection or a command that writes, moves or
+  deletes files, unless it is a `harness` command.
+* anything else: nothing.
+
+`install` merges the template's `hooks` into `.claude/settings.json` the way it merges
+permission rules. The Bash rule is a tripwire, not a wall: HAR-2, HAR-20 and HAR-23 are
+what a determined edit still has to get past.
+
+Source: Claude Code hooks reference (code.claude.com/docs/en/hooks, read 2026-12-22): exit 0 with a `hookSpecificOutput.permissionDecision` of `deny` blocks a tool call in every permission mode, plain stdout of `SessionStart` enters the context, no hook can force a skill to load; METR 2025 (instructions do not stop evaluator edits)
+Code: `harness.hooks.respond`, `harness.hooks.route`, `harness.project.install`
+
+## HAR-26 Report
+`report` returns, for one result, the text to quote when the result is reported: the
+experiment, data kind, run kind and whether `assess` passes without the rerun, naming the
+failed checks; each verdict leaf with, when it has evidence, the value, the operator, the
+protocol path, the threshold and `n`; each control with its numbers and whether it holds; how
+many inputs are listed and how many were opened; the number of runs in the ledger; and a
+last line that says what the result cannot be cited for when it is synthetic or a pilot.
+
+Source: the `verify-results` skill (numbers are read from the result file, not from memory); Beel et al. 2025 (hallucinated numerical results)
+Code: `harness.flow.report`
+
+## HAR-27 Negative results
+A claim may state `expects`: `supported` (the default), `refuted` or `not_tested`. It is
+backed when the stored verdict equals it, under the other conditions of HAR-6, so a
+refuted hypothesis enters the paper the same way a supported one does: as a claim with
+numbers. A claim that expects anything else is never backed. For every result that a claim
+marked `in_paper` names, `assess` fails `paper reports every verdict of <result>` unless
+each leaf of its `verdicts` is named by a claim marked `in_paper`, and lists the leaves
+left out, so an arm cannot be dropped from the paper because it failed.
+
+Source: VISION.md, "What counts as evidence" 2 (all three outcomes are reported); Registered Reports (results are published whatever their direction); Arp et al., USENIX Security 2022 (P7, P8: selective reporting); ImpossibleBench (a legitimate way out reduces cheating)
+Code: `harness.runner.assess`
+
+## HAR-28 Typed numbers
+`typed_number_problems` reads every `*.tex` file directly in the paper directory, comments
+removed, and reports each number written as `\num{<digits>}`, as a bare decimal, or before
+`\%` that is neither a numeric value somewhere in the protocol nor a key of
+`paper/typed.json`, a map from the number as typed to the reason it is not a measurement.
+A decimal that is part of a length, an option or a dotted version is not a number in this
+sense. `verify` fails on each problem. A measured number therefore reaches the paper only
+as a macro of HAR-7.
+
+Source: showyourwork (a number in the paper is a build dependency); Beel et al. 2025 (hallucinated numerical results); docs/design.md, "Limits" (typed numbers were prevented by convention only)
+Code: `harness.runner.typed_number_problems`, `harness.runner.verify`

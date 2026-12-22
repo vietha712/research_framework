@@ -64,17 +64,20 @@ def problems(root: Path, packages) -> list:
     return out
 
 
+def _record_problems(root: Path, stem: str, hypotheses) -> list:
+    record = root / "design" / f"{stem}.md"
+    parts = re.split(r"^## (.+)$", record.read_text() if record.exists() else "", flags=re.M)
+    sections = dict(zip(parts[1::2], parts[2::2], strict=True))
+    out = [f"{stem}: design has no {s}" for s in DESIGN_SECTIONS if not sections.get(s, "").strip()]
+    if not set(re.findall(r"\w+", sections.get("Question", ""))) & set(hypotheses):
+        out.append(f"{stem}: Question names no protocol hypothesis")
+    return out
+
+
 def design_problems(root: Path, hypotheses) -> list:
     """Every experiment whose record in `design/` is missing a section or names no protocol hypothesis."""
-    out = []
-    for path in sorted((root / "experiments").glob("[!_]*.py")):
-        record = root / "design" / f"{path.stem}.md"
-        parts = re.split(r"^## (.+)$", record.read_text() if record.exists() else "", flags=re.M)
-        sections = dict(zip(parts[1::2], parts[2::2], strict=True))
-        out += [f"{path.stem}: design has no {s}" for s in DESIGN_SECTIONS if not sections.get(s, "").strip()]
-        if not set(re.findall(r"\w+", sections.get("Question", ""))) & set(hypotheses):
-            out.append(f"{path.stem}: Question names no protocol hypothesis")
-    return out
+    return [problem for path in sorted((root / "experiments").glob("[!_]*.py"))
+            for problem in _record_problems(root, path.stem, hypotheses)]
 
 
 def comment_share(text: str) -> float:

@@ -25,12 +25,18 @@ def _rows(section: str) -> list:
     return [dict(zip(keys, (cell.strip() for cell in line), strict=False)) for line in lines[2:]]
 
 
-def _evidence_ok(root: Path, evidence: str) -> bool:
+def _evidence(root: Path, evidence: str) -> dict | None:
+    """The result file an evidence cell names, when it is a real, confirmatory one."""
     path = root / evidence.strip("`")
     if not evidence or not path.is_file():
-        return False
-    manifest = json.loads(path.read_text()).get("manifest", {})
-    return manifest.get("data_kind") == "real" and manifest.get("run_kind") == "confirmatory"
+        return None
+    doc = json.loads(path.read_text())
+    manifest = doc.get("manifest", {})
+    return doc if manifest.get("data_kind") == "real" and manifest.get("run_kind") == "confirmatory" else None
+
+
+def _verdicts(tree) -> set:
+    return set().union(*map(_verdicts, tree.values())) if isinstance(tree, dict) else {tree}
 
 
 def _question_problems(root: Path, rows: list) -> list:
@@ -40,8 +46,15 @@ def _question_problems(root: Path, rows: list) -> list:
         status = row.get("status", "")
         if not STATUS.fullmatch(status):
             out.append(f"research question {row.get('id')}: status {status!r} is not in the vocabulary")
-        elif status in ("supported", "refuted") and not _evidence_ok(root, row.get("evidence", "")):
-            out.append(f"research question {row.get('id')}: {status} {NEEDS_EVIDENCE}")
+        elif status in ("supported", "refuted"):
+            doc = _evidence(root, row.get("evidence", ""))
+            named = set(re.findall(r"\w+", row.get("hypothesis", "")))
+            stored = doc.get("payload", {}).get("verdicts", {}) if doc else {}
+            if doc is None:
+                out.append(f"research question {row.get('id')}: {status} {NEEDS_EVIDENCE}")
+            elif status not in _verdicts({k: v for k, v in stored.items() if k in named}):
+                out.append(f"research question {row.get('id')}: {status} is not a verdict of its hypothesis in "
+                           f"{row['evidence'].strip('`')}")
     return out
 
 
