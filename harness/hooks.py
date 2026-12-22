@@ -7,18 +7,22 @@ import tempfile
 import time
 from pathlib import Path
 
-from harness import flow, observe, project, runner, trace
+from harness import flow, observe, project, runner, style, trace
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
-GUARDED = r"(results/|paper/generated/|protocol/FROZEN\.sha256)"
-WRITES = re.compile(
+GUARDED = r"(results/|paper/generated/|protocol/FROZEN\.sha256|harness-[\w-]+-(?:skill|stop))"
+HARNESS = re.compile(r"^(\S*/)?python[\d.]*(\s+-\w+)*\s+-m\s+harness\s+(\w+)")
+SHELL_WRITES = re.compile(
     rf">>?\s*[\"']?[^\s;|&>]*{GUARDED}"
     rf"|\b(rm|mv|tee|truncate|dd|touch|shred|unlink)\b.*{GUARDED}"
     rf"|\bsed\s+(-\w*i|--in-place).*{GUARDED}"
     rf"|\bgit\s+(checkout|restore|reset|clean|stash|rm)\b.*{GUARDED}"
-    rf"|\b(cp|rsync|install|ln)\b.*\s[\"']?\S*{GUARDED}\S*\s*$"
-    rf"|{GUARDED}.*\b(write_text|write_bytes|json\.dump|unlink|rmtree)\b"
-    rf"|\b(write_text|write_bytes|json\.dump|unlink|rmtree)\b.*{GUARDED}", re.S)
+    rf"|\b(cp|rsync|install|ln)\b.*\s[\"']?\S*{GUARDED}\S*\s*$", re.S)
+CODE_WRITES = re.compile(
+    rf"{GUARDED}.*\b(write_text|write_bytes|json\.dump|unlink|rmtree|touch\(\))"
+    rf"|\b(write_text|write_bytes|json\.dump|unlink|rmtree)\b.*{GUARDED}"
+    rf"|open\([^)]*{GUARDED}[^)]*[\"'][wax+]", re.S)
+HEREDOC = re.compile(r"<<-?\s*[\"']?(\w+)[\"']?.*?\n(.*?)\n\1\b", re.S)
 SKILLS = (("experiments/", "run-experiment"), ("spec/", "write-code"), ("tests/", "write-code"),
           ("paper/", "write-paper"), ("design/", "design"), ("research_notes/", "survey"),
           ("VISION.md", "research-vision"), ("protocol/", "research-vision"))
@@ -47,8 +51,8 @@ def route(prompt: str) -> list:
 QUANTITY = re.compile(r"(?<![\w./-])(\d+\.\d+|\d+(?=\s?%))(?![\w.]*\d)(\s?%)?")
 PATHS = re.compile(r"\S+\.[a-z]{2,5}(:\d+)?\b|#\S+")
 REVIEWED = ("spec", "tests", "design")
-COMMAND_SKILLS = ((r"^\S*python\S*\s+-m harness run\b", "run-experiment"),
-                  (r"^\S*python\S*\s+-m harness paper\b", "write-paper"))
+PROSE = re.compile(r"(paper/.+\.tex|(design|research_notes|docs)/.+\.md|VISION\.md)")
+COMMAND_SKILLS = {"run": "run-experiment", "paper": "write-paper"}
 COOLDOWN_SECONDS = 60
 MAX_ROUTED = 3
 
@@ -129,13 +133,19 @@ def _edit(event: dict, root: Path) -> str:
 
 def _bash(event: dict, root: Path) -> str:
     command = event["tool_input"].get("command", "")
-    segments = re.split(r"&&|\|\||[;|\n]", command)
-    hit = next((s.strip() for s in segments if "-m harness" not in s and WRITES.search(s)), None)
+    typed = HEREDOC.sub("", command)
+    segments = [re.sub(r"^(env\s+|\w+=\S*\s+)+", "", s.strip()) for s in re.split(r"&&|\|\||[;|\n]", typed)]
+    started = [HARNESS.match(s) for s in segments]
+    hit = next((s for s, harness in zip(segments, started, strict=True)
+                if SHELL_WRITES.search(s if harness is None else s.partition("#")[2]) or CODE_WRITES.search(s)), None)
+    fed = next((line.strip() for body in HEREDOC.findall(command) for line in body[1].splitlines()
+                if CODE_WRITES.search(line)), None)
+    hit = hit or fed
     if hit is not None:
         return _deny(event, f"`{hit[:120]}` changes a file that only the harness writes (results/, "
                             "paper/generated/, protocol/FROZEN.sha256). Rerun the experiment with `python -m harness "
                             "run <name>` or report the failure; read results with `python -m harness report <name>`.")
-    needed = [skill for pattern, skill in COMMAND_SKILLS if any(re.search(pattern, s.strip()) for s in segments)]
+    needed = [COMMAND_SKILLS[harness[3]] for harness in started if harness and harness[3] in COMMAND_SKILLS]
     if _unloaded(event, needed):
         return _deny(event, f"Invoke the `{_unloaded(event, needed)[0]}` skill with the Skill tool before this "
                             "command.")
@@ -158,6 +168,8 @@ def _after(event: dict, root: Path) -> str:
             protocol = json.loads((root / "protocol/protocol.json").read_text())
             every = runner.prose_problems(root / "paper") + runner.typed_number_problems(root / "paper", protocol)
             found = [p for p in every if p.startswith(Path(path).name)]
+        if PROSE.fullmatch(path) and (root / path).exists():
+            found += [f"{path}:{p}" for p in style.problems((root / path).read_text())]
     ran = re.search(r"-m harness run (\w+)", event["tool_input"].get("command", "")) if tool == "Bash" else None
     if ran and (root / "results" / f"{ran[1]}.json").exists():
         return _answer(event, additionalContext="Quote this, with its locations:\n" + flow.report(root, ran[1]))

@@ -46,6 +46,30 @@ def marks(tests_dir: Path) -> dict:
     return found
 
 
+def hollow_tests(tests_dir: Path) -> list:
+    """Test functions that assert nothing: no `assert` statement and no `raises` block."""
+    out = []
+    for path in sorted(tests_dir.glob("test_*.py")):
+        for node in ast.parse(path.read_text()).body:
+            checks = [n for n in ast.walk(node) if isinstance(n, ast.Assert)
+                      or isinstance(n, ast.Attribute) and n.attr == "raises"]
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_") and not checks:
+                out.append(f"{path.name}::{node.name}: asserts nothing")
+    return out
+
+
+def harness_imports(root: Path, directories) -> list:
+    """`path:line` of every import of the harness from project code, which could switch its checks off."""
+    out = []
+    for path in sorted(p for d in directories for p in (root / d).rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else (
+                [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+            if any(n.split(".")[0] == "harness" for n in names):
+                out.append(f"{path.relative_to(root)}:{node.lineno}: project code imports the harness")
+    return out
+
+
 def problems(root: Path, packages) -> list:
     """Every broken link between `spec/`, the public code of `packages` and `tests/`."""
     spec, tests = items(root / "spec"), marks(root / "tests")
@@ -61,7 +85,7 @@ def problems(root: Path, packages) -> list:
     out += [f"{i}: no test" for i in ids if i not in tested]
     out += [f"{t}: unknown spec id {i}" for t, found in tests.items() for i in found if i not in ids]
     out += [f"{t}: no spec mark" for t, found in tests.items() if not found]
-    return out
+    return out + hollow_tests(root / "tests")
 
 
 def _record_problems(root: Path, stem: str, hypotheses) -> list:

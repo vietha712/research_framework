@@ -39,6 +39,15 @@ def _verdicts(tree) -> set:
     return set().union(*map(_verdicts, tree.values())) if isinstance(tree, dict) else {tree}
 
 
+def _cited(root: Path, name: str) -> list:
+    """(id, evidence path) of every research question the vision file states as supported or refuted."""
+    text = (root / name).read_text() if (root / name).exists() else ""
+    parts = re.split(r"^## (.+)$", text, flags=re.M)
+    body = next((b for title, b in zip(parts[1::2], parts[2::2], strict=True) if "Research questions" in title), "")
+    return [(row.get("id"), row.get("evidence", "").strip("`")) for row in _rows(body)
+            if row.get("status") in ("supported", "refuted")]
+
+
 def _question_problems(root: Path, rows: list) -> list:
     ids = [row.get("id", "") for row in rows]
     out = [f"research question {i}: repeated id" for i in sorted(set(ids)) if ids.count(i) > 1]

@@ -79,6 +79,14 @@ def _number(value) -> str:
     return "not tested" if value is None else str(value)
 
 
+def _rule(proto: dict, ident: str) -> str:
+    try:
+        op, threshold, min_n = runner.rule_of({**proto["hypotheses"], **proto["gates"]}.get(ident))
+    except ValueError as problem:
+        return str(problem)
+    return f"protocol rule: {op} {threshold} with n of at least {min_n}"
+
+
 def report(root: Path, name: str) -> str:
     """The text to quote when result `name` is reported; every number in it comes from the result file."""
     protocol, results, claims = _paths(root)
@@ -93,10 +101,9 @@ def report(root: Path, name: str) -> str:
     for path, verdict in runner._leaves(payload["verdicts"]):
         leaf = runner._lookup(payload.get("evidence", {}), path)
         basis, where = "stated by the experiment, no evidence entry", "verdicts"
-        if isinstance(leaf, dict) and "op" in leaf:
+        if isinstance(leaf, dict) and "value" in leaf:
             where = "evidence"
-            basis = (f"{_number(leaf.get('value'))} {leaf['op']} {'.'.join(leaf['threshold'])} = "
-                     f"{runner._lookup(proto, leaf['threshold'])}, n={leaf.get('n')}")
+            basis = f"{_number(leaf.get('value'))}, n={leaf.get('n')}; {_rule(proto, path[0])}"
         lines.append(f"Verdict {'/'.join(path)}: {verdict} ({basis}) [{at}/payload/{where}/{'/'.join(path)}]")
     for index, control in enumerate(payload.get("controls", [])):
         numbers = ", ".join(f"{k}={v}" for k, v in sorted(control.items()) if k not in ("name", "kind"))

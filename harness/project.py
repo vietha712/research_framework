@@ -80,6 +80,7 @@ def check(root: Path) -> list:
             share = trace.comment_share(text)
             if share > cfg["max_comment_share"]:
                 out.append(f"{path.relative_to(root)}: comment share {share:.2f} over {cfg['max_comment_share']}")
+    out += trace.harness_imports(root, cfg["code"]) if root != runner.Path(__file__).parents[1] else []
     extra = vision.problems(root, cfg["vision"]) if "vision" in cfg else []
     if "splits" in cfg:
         extra += mlsec.split_problems(root, cfg["splits"])

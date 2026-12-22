@@ -10,7 +10,9 @@
       "Edit(/protocol/**)",
       "Edit(/tests/**)",
       "Edit(/pyproject.toml)",
-      "Edit(/provenance/**)"
+      "Edit(/provenance/**)",
+      "Edit(/paper/claims.json)",
+      "Edit(/paper/typed.json)"
     ]
   },
   "hooks": {

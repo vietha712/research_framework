@@ -7,6 +7,7 @@ import importlib
 import json
 import math
 import operator
+import os
 import pkgutil
 import re
 import subprocess
@@ -15,7 +16,7 @@ import tomllib
 from importlib import metadata
 from pathlib import Path
 
-from harness import mlsec, observe, project
+from harness import mlsec, observe, project, vision
 
 DECIMALS = 6
 RUN_KINDS = ("pilot", "confirmatory")
@@ -27,6 +28,7 @@ CONTROL_KINDS = ("binomial", "min", "zero_mean")
 OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 LEDGER = "ledger.jsonl"
 TYPED = "typed.json"
+PINNED = {"PYTHONHASHSEED": "0", "TZ": "UTC", "LC_ALL": "C"}
 NUMBER = re.compile(r"\\num\{\s*(-?\d+(?:\.\d+)?)\s*\}"
                     r"|(?<![\w.\\{/-])(\d+\.\d+)(?![\w}.]|\\[a-z])|(\d+(?:\.\d+)?)\s*\\%")
 LEDGER_KEYS = ("experiment", "data_kind", "run_kind", "payload_sha256", "protocol_sha256", "code_sha256",
@@ -74,7 +76,8 @@ def registry() -> dict:
 
 
 def _tree_sha(root: Path, directories) -> str:
-    files = sorted(p for d in directories for p in (root / d).rglob("*.py"))
+    files = sorted(p for d in directories for p in (root / d).rglob("*")
+                   if p.is_file() and "__pycache__" not in p.parts)
     return _sha(b"".join(str(p.relative_to(root)).encode() + p.read_bytes() for p in files))
 
 
@@ -84,12 +87,17 @@ def code_sha() -> str:
 
 
 def environment_sha() -> str:
-    """Hash of the Python minor version, the installed version of every pinned requirement and the harness source."""
-    lines = (project_root() / "requirements.txt").read_text().split()
-    pins = sorted(line.split("==")[0] for line in lines if "==" in line)
+    """Hash of the Python minor version, every installed distribution, the pinned settings and the harness source."""
+    installed = sorted({f"{d.metadata['Name']}=={d.version}" for d in metadata.distributions()})
     python = f"python=={sys.version_info.major}.{sys.version_info.minor}"
     harness = f"harness=={_tree_sha(Path(__file__).parent, ['.'])}"
-    return _sha(" ".join([python, harness, *(f"{p}=={metadata.version(p)}" for p in pins)]).encode())
+    pins = [f"{key}={os.environ.get(key)}" for key in PINNED]
+    return _sha(" ".join([python, harness, *pins, *installed]).encode())
+
+
+def tool_versions(tools) -> dict:
+    """SHA-256 of what each external program prints for `--version`."""
+    return {tool: _sha(subprocess.run([tool, "--version"], capture_output=True).stdout) for tool in sorted(tools)}
 
 
 def _clean(obj):
@@ -102,8 +110,10 @@ def _clean(obj):
         return obj
     if hasattr(obj, "item"):
         obj = obj.item()
+    if isinstance(obj, float) and not math.isfinite(obj):
+        raise ValueError(f"the payload holds {obj}; a value that cannot be computed is stated as None with its reason")
     if isinstance(obj, float):
-        return round(obj, DECIMALS) if math.isfinite(obj) else None
+        return round(obj, DECIMALS)
     return obj
 
 
@@ -142,8 +152,11 @@ def runs(results: Path, name: str) -> list:
 def ledger_problems(results: Path) -> list:
     """Every ledger line that does not carry the hash of the line before it."""
     lines = _ledger(results)
-    return [f"ledger line {i + 1}: does not follow the line before it" for i, line in enumerate(lines)
-            if json.loads(line).get("previous") != (_sha(lines[i - 1].encode()) if i else "")]
+    committed = _git("show", f"HEAD:{observe.relative(project_root(), results / LEDGER)}").splitlines()
+    intact = lines[:len(committed)] == committed
+    rewritten = [] if intact else ["ledger: lines that were committed have been changed or removed"]
+    return rewritten + [f"ledger line {i + 1}: does not follow the line before it" for i, line in enumerate(lines)
+                        if json.loads(line).get("previous") != (_sha(lines[i - 1].encode()) if i else "")]
 
 
 def plan_problems(root: Path, results: Path, name: str) -> list:
@@ -177,18 +190,21 @@ def _execute(name: str, module, proto: dict, root: Path, results: Path) -> tuple
             raise PermissionError(f"{name}: pilot INPUTS cannot include test item {item}")
     if module.DATA_KIND == "real" and not listed:
         raise PermissionError(f"{name}: real data needs INPUTS")
-    with observe.watch(root, (results, root / "paper/generated")) as seen, mlsec.pilot_guard(root, blocked):
+    guarded = (results, root / "paper/generated")
+    with observe.watch(root, guarded, getattr(module, "TOOLS", ())) as seen, mlsec.pilot_guard(root, blocked):
         payload = _clean(module.run(proto))
-    allowed = set(declared) | {"protocol/protocol.json", cfg.get("splits")}
-    inside = {kind: sorted(p for p in seen[kind] if not p.startswith("..")) for kind in seen}
-    if set(inside["reads"]) - allowed:
-        raise PermissionError(f"{name}: read files that are not in INPUTS: {sorted(set(inside['reads']) - allowed)}")
-    if inside["writes"]:
-        raise PermissionError(f"{name}: wrote files inside the project: {inside['writes']}")
-    opened = sorted(path for key, path in declared.items() if key in seen["reads"])
-    if module.DATA_KIND == "real" and not opened:
-        raise PermissionError(f"{name}: real data, but none of its INPUTS was opened")
-    return payload, opened
+    allowed = set(declared) | {"protocol/protocol.json", cfg.get("splits")} | seen["writes"]
+    undeclared = sorted(seen["reads"] - allowed)
+    if undeclared:
+        raise PermissionError(f"{name}: read files that are not in INPUTS: {undeclared}")
+    inside = sorted(p for p in seen["writes"] if not p.startswith(".."))
+    if inside:
+        raise PermissionError(f"{name}: wrote files inside the project: {inside}")
+    unopened = sorted(path for key, path in declared.items() if key not in seen["reads"])
+    if module.DATA_KIND == "real" and unopened:
+        raise PermissionError(f"{name}: real data, but {len(unopened)} of its {len(listed)} INPUTS were never "
+                              f"opened: {unopened[:5]}")
+    return payload, sorted(path for key, path in declared.items() if key in seen["reads"])
 
 
 def run(name: str, protocol: Path, results: Path) -> Path:
@@ -204,7 +220,7 @@ def run(name: str, protocol: Path, results: Path) -> Path:
     payload, opened = _execute(name, module, json.loads(protocol.read_text()), root, results)
     manifest = {"experiment": name, "data_kind": module.DATA_KIND, "run_kind": module.RUN_KIND,
                 "inputs": inputs, "inputs_read": opened, "design_sha256": _design_sha(root, name),
-                "module_sha256": _module_sha(root, name),
+                "module_sha256": _module_sha(root, name), "tools": tool_versions(getattr(module, "TOOLS", ())),
                 "protocol_sha256": _sha(protocol.read_bytes()), "code_sha256": code_sha(),
                 "environment_sha256": environment_sha(), "payload_sha256": _payload_sha(payload),
                 "git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain"))}
@@ -221,26 +237,43 @@ def run(name: str, protocol: Path, results: Path) -> Path:
 
 
 def _leaves(tree, path=()):
-    """(path, leaf) for every leaf of a verdict or evidence tree; an evidence leaf is the dict that holds `op`."""
-    if isinstance(tree, dict) and "op" not in tree:
+    """(path, leaf) for every leaf of a verdict or evidence tree; an evidence leaf is the dict that holds `value`."""
+    if isinstance(tree, dict) and "value" not in tree:
         for key, value in tree.items():
             yield from _leaves(value, (*path, key))
     else:
         yield path, tree
 
 
-def derive(leaf: dict, proto: dict) -> str:
-    """The verdict that follows from an evidence leaf and the protocol threshold it names."""
-    threshold = _lookup(proto, leaf.get("threshold", ()))
-    if leaf.get("op") not in OPS:
-        raise ValueError(f"operator {leaf.get('op')!r} is not one of {', '.join(OPS)}")
-    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
-        raise ValueError(f"protocol has no number at {'.'.join(map(str, leaf.get('threshold', ())))}")
-    if isinstance(leaf.get("n"), bool) or not isinstance(leaf.get("n"), int) or leaf["n"] < 1:
+def _count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _quantity(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def rule_of(entry: dict) -> tuple:
+    """(operator, threshold, min_n) of a protocol hypothesis or gate; raises when its `rule` is absent or malformed."""
+    rule = entry.get("rule") if isinstance(entry, dict) else None
+    if not isinstance(rule, dict):
+        raise ValueError("the protocol states no rule for it")
+    threshold = entry.get(rule.get("threshold")) if isinstance(rule.get("threshold"), str) else rule.get("threshold")
+    if rule.get("op") not in OPS or not _quantity(threshold) or not _count(rule.get("min_n")):
+        raise ValueError("its protocol rule needs op (one of " + ", ".join(OPS) + "), a numeric threshold and min_n")
+    return rule["op"], threshold, rule["min_n"]
+
+
+def derive(leaf: dict, entry: dict) -> str:
+    """The verdict that follows from an evidence leaf under the rule the protocol states for its hypothesis."""
+    op, threshold, min_n = rule_of(entry)
+    if not _count(leaf.get("n")):
         raise ValueError("evidence needs n, the number of units behind the value")
-    if leaf.get("tested") is False or leaf.get("value") is None:
+    if leaf.get("value") is not None and not _quantity(leaf["value"]):
+        raise ValueError("the evidence value is not a number")
+    if leaf.get("tested") is False or leaf.get("value") is None or leaf["n"] < min_n:
         return "not_tested"
-    return "supported" if OPS[leaf["op"]](leaf["value"], threshold) else "refuted"
+    return "supported" if OPS[op](leaf["value"], threshold) else "refuted"
 
 
 def shape_problems(manifest: dict, payload: dict) -> list:
@@ -256,12 +289,14 @@ def shape_problems(manifest: dict, payload: dict) -> list:
 
 def _control_ok(c: dict, limits: dict) -> bool:
     if c["kind"] == "binomial":
-        p = c["expected"]
-        return abs(c["hits"] - c["n"] * p) <= limits["z_max"] * math.sqrt(c["n"] * p * (1 - p))
+        p, n, hits = c.get("expected"), c.get("n"), c.get("hits")
+        formed = _count(n) and _quantity(p) and 0 < p < 1 and _quantity(hits) and 0 <= hits <= n
+        return formed and abs(hits - n * p) <= limits["z_max"] * math.sqrt(n * p * (1 - p))
     if c["kind"] == "min":
-        return c["value"] >= limits["oracle_min"]
+        return _quantity(c.get("value")) and c["value"] >= limits["oracle_min"]
     if c["kind"] == "zero_mean":
-        return abs(c["mean"]) <= limits["z_max"] * c["se"]
+        formed = _quantity(c.get("mean")) and _quantity(c.get("se")) and c["se"] > 0 and _count(c.get("n"))
+        return formed and abs(c["mean"]) <= limits["z_max"] * c["se"]
     return False
 
 
@@ -290,14 +325,24 @@ def _result_checks(name: str, doc: dict, proto: dict, results: Path, current: di
               ("inputs unchanged since run", _inputs_ok(man.get("inputs")), "")]
     if current["splits"] is not None:
         checks.append(("splits unchanged since run", man.get("splits_sha256") == current["splits"], ""))
+    checks.append(("tools unchanged since run", man.get("tools", {}) == tool_versions(man.get("tools", {})), ""))
     if man.get("run_kind") == "confirmatory":
         relabelled = any(r["payload_sha256"] == man["payload_sha256"] and r["run_kind"] == "pilot" for r in history)
         checks.append(("not a relabelled pilot", not relabelled, ""))
+        checks.append(("run from a committed tree", man.get("git_dirty") is False, ""))
+        record = current["root"] / "design" / f"{name}.md"
+        explained = (record.read_text() if record.exists() else "").partition("\n## Changes")[2]
+        others = sorted({r["payload_sha256"][:12] for r in history if r["run_kind"] == "confirmatory"}
+                        - {man["payload_sha256"][:12]})
+        owed = [sha for sha in others
+                if not re.search(rf"^- \d{{4}}-\d{{2}}-\d{{2}} deviation {sha}: \S", explained, re.M)]
+        checks.append(("one confirmatory outcome, or each other one explained as a deviation", not owed,
+                       ", ".join(owed)))
     checks.append(("verdicts are protocol hypotheses or gates", set(payload["verdicts"]) <= current["allowed"], ""))
     checks += [(problem, False, "") for problem in shape_problems(man, payload)]
     for path, leaf in _leaves(payload.get("evidence", {})):
         try:
-            ok, detail = derive(leaf, proto) == _lookup(payload["verdicts"], path), ""
+            ok, detail = derive(leaf, current["rules"].get(path[0])) == _lookup(payload["verdicts"], path), ""
         except ValueError as problem:
             ok, detail = False, str(problem)
         checks.append((f"verdict {'/'.join(path)} follows from its evidence", ok, detail))
@@ -323,7 +368,8 @@ def assess(protocol: Path, results: Path, claims: Path, rerun: bool = True) -> t
     splits = root / cfg["splits"] if cfg.get("splits") else None
     current = {"root": root, "protocol": _sha(proto_bytes), "code": code_sha(), "environment": environment_sha(),
                "splits": _sha(splits.read_bytes()) if splits and splits.is_file() else None,
-               "allowed": set(proto["hypotheses"]) | set(proto["gates"]), "mlsec": cfg.get("mlsec")}
+               "allowed": set(proto["hypotheses"]) | set(proto["gates"]), "mlsec": cfg.get("mlsec"),
+               "rules": {**proto["hypotheses"], **proto["gates"]}}
     experiments = registry()
     checks, docs, numbers = [], {}, {}
     frozen = protocol.with_name("FROZEN.sha256")
@@ -346,21 +392,28 @@ def assess(protocol: Path, results: Path, claims: Path, rerun: bool = True) -> t
         doc = docs.get(claim["result"])
         verdict = _lookup(doc["payload"]["verdicts"], claim["verdict"]) if doc else None
         evidence = _lookup(doc["payload"].get("evidence", {}), claim["verdict"]) if doc else None
-        derived = isinstance(evidence, dict) and "op" in evidence
+        derived = isinstance(evidence, dict) and "value" in evidence
         man = doc["manifest"] if doc else {}
         expects = claim.get("expects", "supported")
         backed = (claim["result"] in fresh and verdict == expects and expects in VERDICTS and derived
-                  and man["data_kind"] == claim["needs_data"] and man.get("run_kind") == "confirmatory")
+                  and man["data_kind"] == claim["needs_data"] == "real" and man.get("run_kind") == "confirmatory")
         detail = "backed" if backed else (f"unbacked (verdict={verdict}, evidence={'yes' if derived else 'no'}, "
                                           f"data={man.get('data_kind')}, run={man.get('run_kind')})")
         checks.append((f"claim {claim['id']}: not in paper unless backed", backed or not claim["in_paper"], detail))
         if backed:
             numbers.update({macro: _lookup(doc["payload"], path) for macro, path in claim.get("numbers", {}).items()})
-    reported = [c for c in json.loads(claims.read_text()) if c["in_paper"]]
-    for name in sorted({c["result"] for c in reported} & set(docs)):
-        named = {tuple(c["verdict"]) for c in reported if c["result"] == name}
+    listed = json.loads(claims.read_text())
+    confirmed = {n for n, d in docs.items() if (d["manifest"]["data_kind"], d["manifest"].get("run_kind"))
+                 == ("real", "confirmatory")}
+    for name in sorted((confirmed | {c["result"] for c in listed if c["in_paper"]}) & set(docs)):
+        about = [c for c in listed if c["result"] == name]
+        kept = [c for c in about if c["in_paper"]] or [c for c in about if str(c.get("omitted", "")).strip()]
+        named = {tuple(c["verdict"]) for c in kept}
         left = ["/".join(path) for path, _ in _leaves(docs[name]["payload"]["verdicts"]) if path not in named]
         checks.append((f"paper reports every verdict of {name}", not left, ", ".join(left)))
+    if cfg.get("vision"):
+        checks += [(f"vision {ident}: its evidence passes verify", Path(cited).stem in fresh, cited)
+                   for ident, cited in vision._cited(root, cfg["vision"])]
     return checks, numbers
 
 
@@ -372,15 +425,22 @@ def _numbers(tree) -> set:
     return {float(tree)} if isinstance(tree, (int, float)) and not isinstance(tree, bool) else set()
 
 
+def _sources(paper: Path) -> list:
+    return sorted(p for p in paper.rglob("*.tex") if "generated" not in p.relative_to(paper).parts)
+
+
 def typed_number_problems(paper: Path, proto: dict) -> list:
-    """Numbers typed into the LaTeX sources that are neither protocol values nor declared in `typed.json`."""
+    """Numbers typed into the LaTeX sources that `typed.json` does not declare, or declares against the protocol."""
     declared = json.loads((paper / TYPED).read_text()) if (paper / TYPED).exists() else {}
-    allowed = _numbers(proto) | {float(key) for key in declared}
-    out = []
-    for path in sorted(paper.glob("*.tex")):
+    held = {key: _lookup(proto, reason[len("protocol:"):].split("."))
+            for key, reason in declared.items() if reason.startswith("protocol:")}
+    out = [f"{TYPED}: {key} is declared as {declared[key]} but the protocol holds {value!r} there"
+           for key, value in sorted(held.items()) if not (_quantity(value) and float(key) == value)]
+    allowed = {float(key) for key, reason in declared.items() if reason.strip()}
+    for path in _sources(paper):
         text = re.sub(r"(?<!\\)%.*", "", path.read_text())
         found = {next(g for g in groups if g) for groups in NUMBER.findall(text)}
-        out += [f"{path.name}: typed number {n} is neither a protocol value nor declared in {TYPED}"
+        out += [f"{path.relative_to(paper)}: typed number {n} is not declared in {TYPED}"
                 for n in sorted(found, key=float) if float(n) not in allowed]
     return out
 
@@ -388,7 +448,7 @@ def typed_number_problems(paper: Path, proto: dict) -> list:
 def prose_problems(paper: Path) -> list:
     """`file:line` of paper text that tells the history of the project instead of stating a result."""
     out = []
-    for path in sorted(paper.glob("*.tex")):
+    for path in _sources(paper):
         exempt = False
         for number, line in enumerate(path.read_text().splitlines(), 1):
             heading = re.search(r"\\(?:sub)*section\*?\{([^}]*)\}", line)
@@ -397,7 +457,8 @@ def prose_problems(paper: Path) -> list:
                           re.sub(r"(?<!\\)%.*", "", line))
             found = None if exempt else HISTORY.search(text)
             if found:
-                out.append(f"{path.name}:{number}: reads as project history, not as a result: {found[0]!r}")
+                out.append(f"{path.relative_to(paper)}:{number}: reads as project history, not as a result: "
+                           f"{found[0]!r}")
     return out
 
 
@@ -432,6 +493,8 @@ def export(protocol: Path, results: Path, claims: Path) -> Path:
 
 def main(argv=None, root: Path | None = None) -> int:
     from harness import flow, hooks
+    if argv is None and any(os.environ.get(key) != value for key, value in PINNED.items()):
+        os.execve(sys.executable, [sys.executable, "-m", "harness", *sys.argv[1:]], {**os.environ, **PINNED})
     ap = argparse.ArgumentParser(prog="python -m harness")
     ap.add_argument("command", choices=["init", "check", "run", "verify", "paper", "status", "report", "hook"])
     ap.add_argument("name", nargs="?")
