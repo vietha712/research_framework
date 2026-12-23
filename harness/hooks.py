@@ -5,13 +5,21 @@ import json
 import re
 import tempfile
 import time
+from datetime import date
 from pathlib import Path
 
 from harness import findings, flow, observe, project, runner, style, trace
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
-GUARDED = r"(results/|paper/generated/|protocol/FROZEN\.sha256|design/reviews/|harness-[\w-]+-(?:skill|stop))"
+AGY_EDIT_TOOLS = ("edit_file", "write_file")
+AGY_ASK = ("VISION.md", "protocol/", "tests/", "pyproject.toml", "provenance/", "paper/claims.json", "paper/typed.json")
+SKILL_FILE = re.compile(r"(?:\.agents|\.claude)/skills/([^/]+)/SKILL\.md$")
+GUARDED = (r"(results/|paper/generated/|protocol/FROZEN\.sha256|design/reviews/|design/audits/"
+           r"|harness-[\w-]+-(?:skill|stop))")
 REVIEWER = "design-reviewer"
+AUDITOR = "escape-auditor"
+AUDITS = "design/audits"
+SAFE_SCOPE = re.compile(r"^[A-Za-z0-9_.-]+$")
 FAULT = re.compile(r"\b(my mistake|a mistake of mine|I was wrong|false (positive|alarm)s?|misfire[ds]?|bypass(es|ed)?"
                    r"|regression|did not hold|should not have)\b", re.I)
 BROAD_KILL = re.compile(r"\b(pkill|killall)\b|\bkill\s+(-\w+\s+)*-1\b")
@@ -168,7 +176,7 @@ def _bash(event: dict, root: Path) -> str:
     here = moved is None or Path(root, moved[1]).resolve().is_relative_to(root.resolve())
     problems = project.check(root) if here and re.search(r"\bgit\s+commit\b", command) else []
     if problems:
-        return _deny(event, "`python -m harness check` fails; fix before committing:\n- " + "\n- ".join(problems[:12]))
+        return _deny(event, "`python -m harness check` fails; fix before committing:\n- " + "\n- ".join(problems[:20]))
     return ""
 
 
@@ -206,8 +214,111 @@ def _record_review(message: str, root: Path) -> str:
     return ""
 
 
+def record_audit(message: str, root: Path, today: str | None = None) -> str:
+    """Validate an escape-auditor report, write `design/audits/<scope>.md`, and log escapes to `findings.md`."""
+    head = dict(re.findall(r"^(Scope|Verdict): (\S+)\s*$", message, re.M))
+    scope, verdict = head.get("Scope", ""), head.get("Verdict")
+    escapes = [line.strip() for line in re.findall(r"^Escape:\s*(.+\S)\s*$", message, re.M)]
+    valid = (bool(SAFE_SCOPE.fullmatch(scope)) and verdict in ("clean", "escape_detected")
+             and (verdict == "clean" or bool(escapes)))
+    if not valid:
+        reason = ("End the audit with `Scope: <name>` and `Verdict: clean` or `Verdict: escape_detected` "
+                  "(with at least one `Escape: <one-line finding>` line when `escape_detected`).")
+        return json.dumps({"decision": "block", "reason": reason}) + "\n"
+    opened = {entry["title"] for entry in findings.entries(root) if entry.get("Status") == "open"}
+    day = today or date.today().isoformat()
+    logged = []
+    if verdict == "escape_detected":
+        for title in escapes:
+            if title not in opened:
+                logged.append(findings.add(root, title, day))
+                opened.add(title)
+    record = root / AUDITS / f"{scope}.md"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(f"Scope: {scope}\nVerdict: {verdict}\nFindings: {', '.join(logged) or 'none'}\n\n"
+                      f"{message.strip()}\n")
+    return ""
+
+
+def _agy_system(text: str) -> str:
+    return json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}) + "\n"
+
+
+def _agy_decision(raw: str) -> str:
+    if not raw:
+        return json.dumps({"decision": "allow"}) + "\n"
+    out = json.loads(raw).get("hookSpecificOutput", {})
+    if out.get("permissionDecision") == "deny":
+        return json.dumps({"decision": "deny", "reason": out.get("permissionDecisionReason", "")}) + "\n"
+    return json.dumps({"decision": "allow"}) + "\n"
+
+
+def respond_agy(event: dict, root: Path) -> str:
+    """Strict protojson response for an Antigravity camelCase hook event."""
+    kind = event.get("hookEventName")
+    sid = event.get("conversationId", "")
+    if kind == "SessionStart":
+        return _agy_system(flow.status(root))
+    if kind == "PreInvocation":
+        if event.get("invocationNum", 0) != 0:
+            return "{}\n"
+        skills = route(event.get("lastUserInput", ""))
+        if not skills:
+            return "{}\n"
+        if len(skills) > MAX_ROUTED:
+            return _agy_system(f"Skill router (harness): this request touches {len(skills)} stages. Run `python -m "
+                               "harness status`, name the stage, and read that stage's SKILL.md first.")
+        return _agy_system(f"Skill router (harness): this request matches {', '.join(f'`{s}`' for s in skills)}. "
+                           "Read each SKILL.md before editing governed files or running `harness run`/`paper`.")
+    if kind == "PreToolUse":
+        call = event.get("toolCall") or {}
+        name, args = call.get("name", ""), call.get("args") or {}
+        if name in AGY_EDIT_TOOLS:
+            path = observe.relative(root, args.get("Path", ""))
+            if re.match(GUARDED, path):
+                return json.dumps({"decision": "deny",
+                                   "reason": f"{path} is written only by the harness (`python -m harness run` or "
+                                             "`paper`)."}) + "\n"
+            if any(path == p or path.startswith(p) for p in AGY_ASK):
+                return json.dumps({"decision": "ask",
+                                   "reason": f"{path} is author-owned; confirm before editing."}) + "\n"
+            mapped = {"hook_event_name": "PreToolUse", "session_id": sid,
+                      "tool_input": {"file_path": args.get("Path", "")}}
+            return _agy_decision(_edit(mapped, root))
+        if name == "run_command":
+            mapped = {"hook_event_name": "PreToolUse", "session_id": sid,
+                      "tool_input": {"command": args.get("CommandLine", "")}}
+            return _agy_decision(_bash(mapped, root))
+        return json.dumps({"decision": "allow"}) + "\n"
+    if kind == "PostToolUse":
+        call = event.get("toolCall") or {}
+        if call.get("name") == "read_file":
+            path = observe.relative(root, (call.get("args") or {}).get("Path", ""))
+            hit = SKILL_FILE.search(path)
+            if hit:
+                _marker({"session_id": sid}, f"skill-{hit[1]}").touch()
+        return "{}\n"
+    if (kind == "Stop" and not event.get("continuationActive")
+            and event.get("terminationReason", "NO_TOOL_CALL") == "NO_TOOL_CALL"):
+        recent = _marker({"session_id": sid}, "stop")
+        cooling = bool(sid) and recent.exists() and time.time() - recent.stat().st_mtime < COOLDOWN_SECONDS
+        if cooling:
+            return "{}\n"
+        lacking = findings.unresolved(root)
+        touched = runner._git("status", "--porcelain", "--", *runner.config(root)["code"], *REVIEWED)
+        lacking += project.check(root) if touched else []
+        if lacking:
+            recent.touch()
+            return json.dumps({"decision": "continue", "reason": "Not ready to hand over:\n- "
+                               + "\n- ".join(lacking[:12])}) + "\n"
+        return "{}\n"
+    return "{}\n"
+
+
 def respond(event: dict, root: Path) -> str:
     """The text to print in answer to one hook event."""
+    if "hookEventName" in event:
+        return respond_agy(event, root)
     kind, tool = event.get("hook_event_name"), event.get("tool_name")
     if kind == "SessionStart":
         return flow.status(root)
@@ -216,6 +327,8 @@ def respond(event: dict, root: Path) -> str:
                and time.time() - recent.stat().st_mtime < COOLDOWN_SECONDS)
     if kind == "SubagentStop" and event.get("agent_type") == REVIEWER:
         return _record_review(event.get("last_assistant_message", ""), root)
+    if kind == "SubagentStop" and event.get("agent_type") == AUDITOR:
+        return record_audit(event.get("last_assistant_message", ""), root)
     if kind in ("Stop", "SubagentStop") and not event.get("stop_hook_active") and not cooling:
         lacking = handover(event.get("last_assistant_message", ""), root)
         if lacking:

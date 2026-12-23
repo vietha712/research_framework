@@ -297,7 +297,9 @@ given run kind, and raises when the entry has no well-formed rule. A rule may ho
 also carries `refuted_value`, and a result that meets neither comparison is `not_tested`:
 this is how a non-inferiority test keeps its inconclusive outcome. A
 payload may carry `evidence`, a tree shaped like `verdicts`; a leaf is
-`{"value": number or null, "n": positive integer}` and optionally `"tested": false`.
+`{"value": number or null, "n": integer}` (positive when all values are present and
+`tested` is not false, and at least `0` when `tested` is false or a value is null) and
+optionally `"tested": false`.
 `derive` returns `not_tested` when `tested` is false, a value is null or `n` is below
 `min_n`, otherwise `supported` when `value op threshold` holds, otherwise `refuted` (with a
 `refuted` comparison: only when that one holds for `refuted_value`); the
@@ -586,3 +588,62 @@ reply admits a fault.
 
 Source: the author's instruction of 2026-12-22 (what was found must not happen again); blameless post-mortem practice (Beyer et al., Site Reliability Engineering, ch. 15: every incident ends in an action item that is tracked); obra/superpowers `writing-skills` (no skill without a failing test first); regression testing
 Code: `harness.findings.entries`, `harness.findings.problems`, `harness.findings.unresolved`, `harness.findings.add`
+
+## HAR-38 Antigravity hooks and managed workspace files
+`install` writes `AGENTS.md` (with the same managed working-rules block as `CLAUDE.md`),
+mirrors every managed skill under `.agents/skills/<name>/SKILL.md`, and merges
+`.agents/hooks.json` so Antigravity invokes `python -m harness hook` on `SessionStart`,
+`PreInvocation`, `PreToolUse`, `PostToolUse` and `Stop`. When `respond` receives an
+Antigravity camelCase payload (`hookEventName`), it dispatches to `respond_agy`, which
+emits strict protojson responses: `SessionStart` injects `flow.status`; `PreInvocation`
+routes skills only when `invocationNum == 0`; `PreToolUse` denies guarded paths,
+incomplete designs, unloaded governing skills, guarded shell writes and failing `git
+commit` checks, and returns `ask` on author-owned files (`VISION.md`, `protocol/`,
+`tests/`, `pyproject.toml`, `provenance/`, `paper/claims.json`, `paper/typed.json`);
+`PostToolUse` marks a skill loaded when `read_file` opens its `SKILL.md`; and `Stop`
+returns `continue` when unresolved findings or failing project checks remain and
+`continuationActive` is false.
+
+Source: Antigravity Customization System (`hooks.json`, `AGENTS.md`, `.agents/skills/`); HAR-13 and HAR-25
+Code: `harness.hooks.respond_agy`
+
+## HAR-39 Independent escape auditor and improvement loop
+The harness installs a read-only agent, `escape-auditor`, that inspects designs, code,
+tests, stored results and `results/ledger.jsonl` for bypasses, faked controls or
+unlogged plan changes without the author's context. Its answer lists zero or more
+`Escape: <one-line finding>` lines and ends with `Scope: <name>` and
+`Verdict: clean` or `Verdict: escape_detected`. `record_audit` validates that format
+(requiring at least one `Escape:` line when `Verdict` is `escape_detected` and blocking
+otherwise), writes the audit to `design/audits/<scope>.md` (guarded against direct agent
+edits), and appends each `Escape:` line as an open finding in `findings.md` via
+`findings.add` unless an open entry with the same title already exists. Every detected
+escape therefore enters the improvement loop of HAR-37 and blocks hand-over and `freeze`
+until closed by a guard and a test. `respond` runs `record_audit` on `SubagentStop` when
+`agent_type` is `escape-auditor`.
+
+Source: the author's request of 2026-12-23 (monitoring agent for escapes with an automatic improvement loop); HAR-34 and HAR-37
+Code: `harness.hooks.record_audit`, `harness.hooks.respond`
+
+## HAR-40 Exact binomial upper-bound control
+`CONTROL_KINDS` includes `upper_bound` for zero-event or rare-event placebos where a
+Gaussian standard error at `p = 0` degenerates. An `upper_bound` control carries integer
+`hits` (`0 <= hits <= n`), positive integer `n`, and `max_upper` strictly between `0` and
+`1`. `clopper_pearson_upper` computes the exact one-sided 95% Clopper-Pearson upper bound
+(`1 - 0.05^(1/n)` at `hits = 0`, `1.0` at `hits = n`, and exact binomial-tail bisection
+otherwise), and `_control_ok` passes iff that bound is at most `max_upper`. Thus `hits = 0`
+at `n = 1` fails (`0.95 > 0.05`), while `hits = 0` at `n = 59` passes (`0.0495 <= 0.05`).
+`mlsec.result_problems` accepts either `zero_mean` or `upper_bound` as the required placebo
+control.
+
+Source: Clopper and Pearson (1934); design-reviewer audit of 2026-12-23 (zero-SE placebo loophole); HAR-4 and HAR-18
+Code: `harness.runner.clopper_pearson_upper`, `harness.mlsec.result_problems`
+
+## HAR-41 Subprocess enforcement in the pilot firewall
+`mlsec.pilot_guard` extends its `sys.addaudithook` listener beyond `open` to also inspect
+`subprocess.Popen` and `os.system` calls. If any command token or argument resolves to (or
+names) a path in the active test-split blocklist, the hook raises `PermissionError`,
+preventing pilot experiments from bypassing HAR-17 through external tools such as `tshark`,
+`tar` or shell commands.
+
+Source: audit of 2026-12-23 (subprocess bypass of Python `open` audit hook); HAR-17
+Code: `harness.mlsec.pilot_guard`

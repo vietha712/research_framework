@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,6 +13,7 @@ ROLES = ("train", "val", "test")
 PITFALLS = tuple(f"P{i}" for i in range(1, 11))
 IMBALANCE_KEYS = ("chance_level", "pr_auc", "mcc", "tpr_at_fpr")
 _ACTIVE_PATHS: set[Path] = set()
+_ACTIVE_ROOT: Path | None = None
 _HOOK_INSTALLED = False
 
 
@@ -19,14 +21,40 @@ def _folds(doc: dict) -> list[dict]:
     return doc["folds"] if "folds" in doc else [doc]
 
 
+def _token_hits(token: str) -> bool:
+    if not token:
+        return False
+    cand = Path(token)
+    if cand.resolve() in _ACTIVE_PATHS:
+        return True
+    if _ACTIVE_ROOT is not None and not cand.is_absolute():
+        return (_ACTIVE_ROOT / cand).resolve() in _ACTIVE_PATHS
+    return False
+
+
 def _audit(event: str, args: tuple) -> None:
-    if event != "open" or not _ACTIVE_PATHS or not args:
+    if not _ACTIVE_PATHS or not args:
         return
-    target = args[0]
-    if isinstance(target, (str, bytes, os.PathLike)):
-        resolved = Path(os.fsdecode(target)).resolve()
-        if resolved in _ACTIVE_PATHS:
-            raise PermissionError(f"pilot run blocked from opening test item: {target}")
+    if event == "open":
+        target = args[0]
+        if isinstance(target, (str, bytes, os.PathLike)):
+            resolved = Path(os.fsdecode(target)).resolve()
+            if resolved in _ACTIVE_PATHS:
+                raise PermissionError(f"pilot run blocked from opening test item: {target}")
+        return
+    if event == "subprocess.Popen" and len(args) >= 2:
+        cmd = args[1]
+        tokens = shlex.split(os.fsdecode(cmd)) if isinstance(cmd, (str, bytes)) else [
+            os.fsdecode(t) for t in cmd if isinstance(t, (str, bytes, os.PathLike))]
+        for tok in tokens:
+            if _token_hits(tok):
+                raise PermissionError(f"pilot run blocked from passing test item to subprocess: {tok}")
+        return
+    if event == "os.system":
+        cmd = os.fsdecode(args[0]) if isinstance(args[0], (str, bytes)) else ""
+        for tok in shlex.split(cmd):
+            if _token_hits(tok):
+                raise PermissionError(f"pilot run blocked from passing test item to subprocess: {tok}")
 
 
 def test_items(splits_path: Path) -> set[str]:
@@ -62,19 +90,21 @@ def split_problems(root: Path, rel_path: str) -> list[str]:
 
 @contextmanager
 def pilot_guard(root: Path, blocked: set[str]):
-    """Block runtime file opens of test-split items while a pilot experiment executes."""
-    global _HOOK_INSTALLED
+    """Block runtime file opens and subprocess calls referencing test-split items during a pilot run."""
+    global _HOOK_INSTALLED, _ACTIVE_ROOT
     if not _HOOK_INSTALLED:
         sys.addaudithook(_audit)
         _HOOK_INSTALLED = True
-    prev = set(_ACTIVE_PATHS)
+    prev, prev_root = set(_ACTIVE_PATHS), _ACTIVE_ROOT
     _ACTIVE_PATHS.clear()
     _ACTIVE_PATHS.update((root / p).resolve() for p in blocked)
+    _ACTIVE_ROOT = root.resolve()
     try:
         yield
     finally:
         _ACTIVE_PATHS.clear()
         _ACTIVE_PATHS.update(prev)
+        _ACTIVE_ROOT = prev_root
 
 
 def result_problems(manifest: dict, payload: dict) -> list[str]:
@@ -95,8 +125,8 @@ def result_problems(manifest: dict, payload: dict) -> list[str]:
     ):
         out.append("exclusions must record total, excluded, and reasons when excluded > 0 (P1/P2)")
     kinds = {c.get("kind") for c in payload.get("controls", ()) if isinstance(c, dict)}
-    if not {"min", "zero_mean"} <= kinds:
-        out.append("controls must include both oracle ('min') and placebo ('zero_mean') checks (P4)")
+    if "min" not in kinds or not (kinds & {"zero_mean", "upper_bound"}):
+        out.append("controls must include both oracle ('min') and placebo ('zero_mean' or 'upper_bound') checks (P4)")
     if not isinstance(payload.get("simple_baseline"), str) or not payload["simple_baseline"].strip():
         out.append("simple_baseline must name a baseline method (P6)")
     br = payload.get("base_rate")

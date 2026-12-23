@@ -1,0 +1,49 @@
+{
+  "research-harness": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "cd .. && PY=.venv/bin/python && { [ -x \"$PY\" ] || PY=python; } && \"$PY\" -m harness hook",
+        "timeout": 120
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "cd .. && PY=.venv/bin/python && { [ -x \"$PY\" ] || PY=python; } && \"$PY\" -m harness hook",
+        "timeout": 30
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd .. && PY=.venv/bin/python && { [ -x \"$PY\" ] || PY=python; } && \"$PY\" -m harness hook",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|read_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd .. && PY=.venv/bin/python && { [ -x \"$PY\" ] || PY=python; } && \"$PY\" -m harness hook",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "cd .. && PY=.venv/bin/python && { [ -x \"$PY\" ] || PY=python; } && \"$PY\" -m harness hook",
+        "timeout": 60
+      }
+    ]
+  }
+}

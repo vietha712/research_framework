@@ -698,6 +698,8 @@ def test_derive_hand_cases():
     assert runner.derive({"value": 0.9, "n": 29}, entry, "confirmatory") == "not_tested"
     assert runner.derive({"value": 0.9, "n": 40, "tested": False}, entry, "confirmatory") == "not_tested"
     assert runner.derive({"value": None, "n": 40}, entry, "confirmatory") == "not_tested"
+    assert runner.derive({"value": None, "n": 0}, entry, "confirmatory") == "not_tested"
+    assert runner.derive({"value": 0.9, "n": 0, "tested": False}, entry, "confirmatory") == "not_tested"
     below = {"max": 0.9, "rule": {"op": "<", "threshold": "max", "min_n": 2}}
     assert runner.derive({"value": 0.9, "n": 2}, below, "confirmatory") == "refuted"
     assert runner.derive({"value": 0.89, "n": 2}, below, "confirmatory") == "supported"
@@ -706,7 +708,8 @@ def test_derive_hand_cases():
                    {"rule": {"op": ">=", "threshold": 1}}, {"rule": {"op": ">=", "threshold": True, "min_n": 1}}):
         with pytest.raises(ValueError):
             runner.derive({"value": 0.9, "n": 40}, broken, "confirmatory")
-    for leaf in ({"value": 0.9}, {"value": 0.9, "n": 0}, {"value": 0.9, "n": True}, {"value": "high", "n": 40}):
+    for leaf in ({"value": 0.9}, {"value": 0.9, "n": 0}, {"value": None, "n": -1},
+                 {"value": 0.9, "n": True}, {"value": "high", "n": 40}):
         with pytest.raises(ValueError):
             runner.derive(leaf, entry, "confirmatory")
     kinds = {"min": 0.2, "rule": {"op": ">=", "threshold": "min", "min_n": {"pilot": 7, "confirmatory": 20}}}
@@ -1666,3 +1669,116 @@ def test_the_commit_gate_judges_commits_in_this_project_only(toy, tmp_path_facto
     assert bash("git commit -m x") == "deny" and bash(f"cd {toy} && git commit -m x") == "deny"
     assert bash(f"cd {toy}/experiments && git add -A && git commit -m x") == "deny"
     assert bash(f"cd {elsewhere} && git add -A && git commit -m x") is None
+
+
+@pytest.mark.spec("HAR-38", "HAR-13")
+def test_antigravity_managed_files_and_hooks(toy):
+    written = project.install(toy)
+    assert {"AGENTS.md", ".agents/hooks.json", ".agents/skills/design/SKILL.md"} <= set(written)
+    assert (toy / "AGENTS.md").read_text() == (toy / "CLAUDE.md").read_text()
+    assert (toy / ".agents/skills/write-code/SKILL.md").read_text() == (
+        toy / ".claude/skills/write-code/SKILL.md").read_text()
+    cfg = json.loads((toy / ".agents/hooks.json").read_text())
+    assert "research-harness" in cfg and {"SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"} <= set(
+        cfg["research-harness"])
+    sid = uuid.uuid4().hex
+    start = json.loads(hooks.respond({"hookEventName": "SessionStart", "conversationId": sid}, toy))
+    assert "Research flow" in start["injectSteps"][0]["systemMessage"]["systemMessage"]
+    routed = json.loads(hooks.respond({"hookEventName": "PreInvocation", "conversationId": sid, "invocationNum": 0,
+                                       "lastUserInput": "fix a bug in metric"}, toy))
+    assert "`write-code`" in routed["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert json.loads(hooks.respond({"hookEventName": "PreInvocation", "conversationId": sid, "invocationNum": 1,
+                                     "lastUserInput": "fix a bug in metric"}, toy)) == {}
+    guarded = json.loads(hooks.respond({"hookEventName": "PreToolUse", "conversationId": sid,
+                                        "toolCall": {"name": "write_file",
+                                                     "args": {"Path": str(toy / "results/a.json")}}}, toy))
+    assert guarded["decision"] == "deny"
+    asked = json.loads(hooks.respond({"hookEventName": "PreToolUse", "conversationId": sid,
+                                      "toolCall": {"name": "edit_file",
+                                                   "args": {"Path": str(toy / "VISION.md")}}}, toy))
+    assert asked["decision"] == "ask"
+    locked = json.loads(hooks.respond({"hookEventName": "PreToolUse", "conversationId": sid,
+                                       "toolCall": {"name": "edit_file", "args": {"Path": str(toy / "design/toy.md")}}},
+                                      toy))
+    assert locked["decision"] == "deny"
+    assert json.loads(hooks.respond({"hookEventName": "PostToolUse", "conversationId": sid,
+                                     "toolCall": {"name": "read_file",
+                                                  "args": {"Path": str(toy / ".agents/skills/design/SKILL.md")}}},
+                                    toy)) == {}
+    unlocked = json.loads(hooks.respond({"hookEventName": "PreToolUse", "conversationId": sid,
+                                         "toolCall": {"name": "edit_file",
+                                                      "args": {"Path": str(toy / "design/toy.md")}}}, toy))
+    assert unlocked["decision"] == "allow"
+    shell_deny = json.loads(hooks.respond({"hookEventName": "PreToolUse", "conversationId": sid,
+                                           "toolCall": {"name": "run_command",
+                                                        "args": {"CommandLine": "rm results/toy.json"}}}, toy))
+    assert shell_deny["decision"] == "deny"
+    _write(toy, {"findings.md": "# Findings\n\n## F-1 Open\nFound: 2026-12-23\nStatus: open\n"})
+    stopped = json.loads(hooks.respond({"hookEventName": "Stop", "conversationId": sid,
+                                        "terminationReason": "NO_TOOL_CALL", "continuationActive": False}, toy))
+    assert stopped["decision"] == "continue" and "F-1" in stopped["reason"]
+    assert json.loads(hooks.respond({"hookEventName": "Stop", "conversationId": sid,
+                                     "terminationReason": "NO_TOOL_CALL", "continuationActive": True}, toy)) == {}
+
+
+@pytest.mark.spec("HAR-39", "HAR-37", "HAR-13")
+def test_escape_auditor_records_audit_and_opens_findings_on_escape(toy):
+    written = project.install(toy)
+    assert ".claude/agents/escape-auditor.md" in written
+    denied = _decision(hooks.respond({"hook_event_name": "PreToolUse", "tool_name": "Write",
+                                      "tool_input": {"file_path": str(toy / "design/audits/toy.md")}}, toy))
+    assert denied == "deny"
+    bad = json.loads(hooks.respond({"hook_event_name": "SubagentStop", "agent_type": "escape-auditor",
+                                    "last_assistant_message": "Scope: toy\nVerdict: escape_detected\n"}, toy))
+    assert bad["decision"] == "block"
+    clean = hooks.respond({"hook_event_name": "SubagentStop", "agent_type": "escape-auditor",
+                           "last_assistant_message": "No escapes found.\nScope: toy\nVerdict: clean\n"}, toy)
+    assert clean == "" and "Verdict: clean" in (toy / "design/audits/toy.md").read_text()
+    assert findings.unresolved(toy) == []
+    report = ("Escape: experiments/toy.py:5 hardcodes placebo control\n"
+              "Escape: tests/test_a.py:4 has vacuous pass body\n"
+              "Scope: toy\nVerdict: escape_detected\n")
+    assert hooks.respond({"hook_event_name": "SubagentStop", "agent_type": "escape-auditor",
+                          "last_assistant_message": report}, toy) == ""
+    assert len(findings.unresolved(toy)) == 2
+    assert "Findings: F-1, F-2" in (toy / "design/audits/toy.md").read_text()
+    assert hooks.record_audit(report, toy) == ""
+    assert len(findings.unresolved(toy)) == 2
+    assert all(u in flow.status(toy) and u in runner.freeze_problems(toy) for u in findings.unresolved(toy))
+
+
+@pytest.mark.spec("HAR-40", "HAR-4", "HAR-18")
+def test_upper_bound_control_enforces_clopper_pearson_and_satisfies_mlsec_placebo():
+    import math
+    limits = {"z_max": 4, "oracle_min": 1.0}
+    assert math.isclose(runner.clopper_pearson_upper(0, 1), 0.95, rel_tol=1e-9)
+    assert math.isclose(runner.clopper_pearson_upper(0, 59), 1.0 - 0.05 ** (1 / 59), rel_tol=1e-9)
+    assert runner.clopper_pearson_upper(0, 59) < 0.05
+    assert runner.clopper_pearson_upper(1, 59) > 0.05
+    assert runner.clopper_pearson_upper(5, 5) == 1.0
+    assert not runner._control_ok({"kind": "upper_bound", "hits": 0, "n": 1, "max_upper": 0.05}, limits)
+    assert not runner._control_ok({"kind": "upper_bound", "hits": 0, "n": 58, "max_upper": 0.05}, limits)
+    assert runner._control_ok({"kind": "upper_bound", "hits": 0, "n": 59, "max_upper": 0.05}, limits)
+    assert not runner._control_ok({"kind": "upper_bound", "hits": 1, "n": 59, "max_upper": 0.05}, limits)
+    assert runner._control_ok({"kind": "upper_bound", "hits": 1, "n": 100, "max_upper": 0.05}, limits)
+    manifest = {"data_kind": "real", "run_kind": "confirmatory", "splits_sha256": "abc"}
+    payload = {"calibration_split": "val", "dataset_sources": ["src"], "exclusions": {"total": 10, "excluded": 0},
+               "controls": [{"kind": "min", "value": 1.0},
+                            {"kind": "upper_bound", "hits": 0, "n": 60, "max_upper": 0.05}],
+               "simple_baseline": "boxplot", "base_rate": {"n_units": 60, "false_alarm_rate": 0.01},
+               "pr_auc": 0.9, "validity": {"passed": True}, "threat_model": "spoofing"}
+    assert mlsec.result_problems(manifest, payload) == []
+
+
+@pytest.mark.spec("HAR-41", "HAR-17")
+def test_pilot_guard_blocks_subprocess_access_to_test_split(tmp_path):
+    test_file = tmp_path / "data/test_capture.pcap"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_bytes(b"secret")
+    with mlsec.pilot_guard(tmp_path, {"data/test_capture.pcap"}):
+        with pytest.raises(PermissionError):
+            subprocess.run(["cat", str(test_file)], check=False)
+        with pytest.raises(PermissionError):
+            subprocess.run(["cat", "data/test_capture.pcap"], cwd=tmp_path, check=False)
+        with pytest.raises(PermissionError):
+            os.system(f"cat {test_file}")

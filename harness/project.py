@@ -10,7 +10,7 @@ from harness import findings, mlsec, refs, runner, trace, vision
 TEMPLATES = Path(__file__).parent / "templates"
 SEED = Path(__file__).parent / "seed"
 BLOCK = re.compile(r"<!-- harness:begin -->.*?<!-- harness:end -->\n", re.S)
-RULES, SETTINGS = "CLAUDE.md", ".claude/settings.json"
+RULES, AGY_RULES, SETTINGS, AGY_HOOKS = "CLAUDE.md", "AGENTS.md", ".claude/settings.json", ".agents/hooks.json"
 MIN_LINES = 20
 
 
@@ -35,14 +35,26 @@ def _settings(current: str) -> str:
     return json.dumps(merged, indent=2) + "\n"
 
 
+def _agy_hooks(current: str) -> str:
+    merged = json.loads(current or "{}")
+    template = json.loads((TEMPLATES / "dot-agents/hooks.json").read_text())
+    for name, cfg in template.items():
+        merged[name] = cfg
+    return json.dumps(merged, indent=2) + "\n"
+
+
 def _wanted(root: Path) -> dict:
     """Content `install` would write, by path relative to the project."""
     wanted = {}
     for template in sorted(p for p in TEMPLATES.rglob("*") if p.is_file()):
         target = _target(template)
         current = (root / target).read_text() if (root / target).exists() else ""
-        merge = {RULES: _rules, SETTINGS: _settings}.get(target)
+        merge = {RULES: _rules, SETTINGS: _settings, AGY_HOOKS: _agy_hooks}.get(target)
         wanted[target] = merge(current) if merge else template.read_text()
+        if target.startswith(".claude/skills/"):
+            wanted[".agents/" + target.removeprefix(".claude/")] = template.read_text()
+    agy_current = (root / AGY_RULES).read_text() if (root / AGY_RULES).exists() else ""
+    wanted[AGY_RULES] = _rules(agy_current)
     return dict(sorted(wanted.items()))
 
 

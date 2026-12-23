@@ -25,7 +25,7 @@ MAX_COMMENT_SHARE = 0.30
 NUMBERS = "generated/numbers.tex"
 DATA_KINDS = ("synthetic", "real")
 VERDICTS = ("supported", "refuted", "not_tested")
-CONTROL_KINDS = ("binomial", "min", "zero_mean")
+CONTROL_KINDS = ("binomial", "min", "zero_mean", "upper_bound")
 OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 LEDGER = "ledger.jsonl"
 TYPED = "typed.json"
@@ -347,12 +347,14 @@ def derive(leaf: dict, entry: dict, run_kind: str) -> str:
     """The verdict that follows from an evidence leaf under the rule the protocol states for its hypothesis."""
     op, threshold, min_n = rule_of(entry, run_kind)
     other = _comparison(entry, entry["rule"]["refuted"]) if "refuted" in entry["rule"] else None
-    if not _count(leaf.get("n")):
-        raise ValueError("evidence needs n, the number of units behind the value")
     values = [leaf.get("value"), *([leaf.get("refuted_value")] if other else [])]
     if any(value is not None and not _quantity(value) for value in values):
         raise ValueError("the evidence value is not a number")
-    if leaf.get("tested") is False or None in values or leaf["n"] < min_n:
+    n = leaf.get("n")
+    empty = leaf.get("tested") is False or None in values
+    if not (isinstance(n, int) and not isinstance(n, bool) and (n >= 0 if empty else n >= 1)):
+        raise ValueError("evidence needs n, the number of units behind the value")
+    if empty or n < min_n:
         return "not_tested"
     if OPS[op](leaf["value"], threshold):
         return "supported"
@@ -364,10 +366,29 @@ def shape_problems(manifest: dict, payload: dict) -> list:
     out = [f"verdict {'/'.join(path)} is {leaf!r}, not one of {', '.join(VERDICTS)}"
            for path, leaf in _leaves(payload.get("verdicts", {})) if leaf not in VERDICTS]
     kinds = {c.get("kind") for c in payload.get("controls", ())}
-    out += [f"no {kind} control" for kind in CONTROL_KINDS if kind not in kinds]
+    out += [f"no {kind} control" for kind in ("binomial", "min") if kind not in kinds]
+    if not (kinds & {"zero_mean", "upper_bound"}):
+        out.append("no zero_mean control")
     if manifest.get("data_kind") == "real" and not manifest.get("inputs"):
         out.append("real data without inputs")
     return out
+
+
+def clopper_pearson_upper(hits: int, n: int, alpha: float = 0.05) -> float:
+    """Exact one-sided (1 - alpha) Clopper-Pearson upper bound for `hits` successes in `n` trials."""
+    if hits >= n:
+        return 1.0
+    if hits <= 0:
+        return 1.0 - alpha ** (1.0 / n)
+    lo, hi = hits / n, 1.0
+    for _ in range(60):
+        mid = (lo + hi) / 2.0
+        tail = sum(math.comb(n, j) * (mid ** j) * ((1.0 - mid) ** (n - j)) for j in range(hits + 1))
+        if tail > alpha:
+            lo = mid
+        else:
+            hi = mid
+    return hi
 
 
 def _control_ok(c: dict, limits: dict) -> bool:
@@ -380,6 +401,11 @@ def _control_ok(c: dict, limits: dict) -> bool:
     if c["kind"] == "zero_mean":
         formed = _quantity(c.get("mean")) and _quantity(c.get("se")) and c["se"] >= 0 and _count(c.get("n"))
         return formed and abs(c["mean"]) <= limits["z_max"] * c["se"]
+    if c["kind"] == "upper_bound":
+        hits, n, cap = c.get("hits"), c.get("n"), c.get("max_upper")
+        int_hits = isinstance(hits, int) and not isinstance(hits, bool)
+        formed = _count(n) and int_hits and 0 <= hits <= n and _quantity(cap) and 0 < cap < 1
+        return formed and clopper_pearson_upper(hits, n) <= cap
     return False
 
 
