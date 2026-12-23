@@ -1782,3 +1782,17 @@ def test_pilot_guard_blocks_subprocess_access_to_test_split(tmp_path):
             subprocess.run(["cat", "data/test_capture.pcap"], cwd=tmp_path, check=False)
         with pytest.raises(PermissionError):
             os.system(f"cat {test_file}")
+
+
+@pytest.mark.spec("HAR-42", "HAR-34")
+def test_record_review_cli_validates_and_writes_review(toy, monkeypatch, capsys):
+    import io
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Bad output\n"))
+    assert runner.main(["record-review"], root=toy) == 1
+    assert "Experiment:" in capsys.readouterr().out
+    review = "All checks passed.\n\nExperiment: toy\nVerdict: accept\n"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(review))
+    assert runner.main(["record-review"], root=toy) == 0
+    written = (toy / "design/reviews/toy.md").read_text()
+    assert f"Reviewed: {runner._design_sha(toy, 'toy')}" in written and "Verdict: accept" in written
+    assert runner.review_problems(toy, "toy") == []

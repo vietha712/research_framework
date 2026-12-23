@@ -31,7 +31,7 @@ LEDGER = "ledger.jsonl"
 TYPED = "typed.json"
 FROZEN = "FROZEN.sha256"
 COMMANDS = ["init", "check", "run", "verify", "paper", "status", "report", "hook", "refs", "power", "freeze",
-            "finding"]
+            "finding", "record-review"]
 PINNED = {"PYTHONHASHSEED": "0", "TZ": "UTC", "LC_ALL": "C"}
 NUMBER = re.compile(r"\\num\{\s*(-?\d+(?:\.\d+)?)\s*\}"
                     r"|(?<![\w.\\{/-])(\d+\.\d+)(?![\w}.]|\\[a-z])|(\d+(?:\.\d+)?)\s*\\%")
@@ -625,6 +625,12 @@ def main(argv=None, root: Path | None = None) -> int:
     protocol, results, claims = root / "protocol/protocol.json", root / "results", root / "paper/claims.json"
     if args.command == "hook":
         print(hooks.respond(json.load(sys.stdin), root), end="")
+        return 0
+    if args.command == "record-review":
+        reply = hooks._record_review(sys.stdin.read(), root)
+        if reply:
+            print(json.loads(reply)["reason"])
+            return 1
         return 0
     if args.command == "finding":
         ident = findings.add(root, args.name, date.today().isoformat())

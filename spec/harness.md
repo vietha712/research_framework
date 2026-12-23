@@ -647,3 +647,16 @@ preventing pilot experiments from bypassing HAR-17 through external tools such a
 
 Source: audit of 2026-12-23 (subprocess bypass of Python `open` audit hook); HAR-17
 Code: `harness.mlsec.pilot_guard`
+
+## HAR-42 CLI design-review recorder
+`python -m harness record-review` reads an independent `design-reviewer` output from
+stdin and passes it to `hooks._record_review(text, root)`, which validates the trailing
+`Experiment: <name>` and `Verdict: accept|revise` lines against an existing design
+record and writes `design/reviews/<name>.md` stamped with `_design_sha(root, name)`. It
+returns exit code `0` on success and `1` (printing the validation reason) on rejection.
+This lets harnesses without Claude Code's `SubagentStop` hook (such as Antigravity)
+record independent design reviews through the guarded CLI without allowing direct agent
+edits to `design/reviews/`.
+
+Source: design-review recording gap in Antigravity (2026-12-23); HAR-34 and HAR-38
+Code: `harness.runner.main`
